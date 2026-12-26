@@ -1,0 +1,282 @@
+package xlsx
+
+import octets
+import std.parse
+import std.text
+import vec
+import xmlstream
+
+fn isTrue(value String) bool {
+    value == "1" || value == "true" || value == "on"
+}
+
+// Returns an attribute whose prefix may be any.
+fn attributeNamed(from xmlstream.Reader, local String) Option<String> {
+    var at usize = 0
+    while at < from.Count() {
+        const one = from.AttributeAt(at)
+        if text.EndsWith(one.Name, ":" + local) {
+            return .Some(text.Copy(one.Value))
+        }
+        at += 1
+    }
+    .None
+}
+
+fn numberIn(value String, fallback u64) u64 {
+    const number = parse.U64(value) else {
+        return fallback
+    }
+    number
+}
+
+fn numberOr(from xmlstream.Reader, name String, fallback u64) u64 {
+    const value = from.Attribute(name) else {
+        return fallback
+    }
+    numberIn(value, fallback)
+}
+
+methods File {
+    // Reads which sheets there are.
+    fn readBook(&self, part String, links links) Result<void, Error> {
+        const data = self.part(part) else reason {
+            return .Err(reason)
+        }
+        var from = xmlstream.NewReader(data)
+        while true {
+            const isMore = child(&from, 0, part) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            // Programs keep what is their own there, with names that others use
+            // too.
+            if from.Is("extLst") {
+                skip(&from, part) else reason {
+                    return .Err(reason)
+                }
+                continue
+            }
+            if from.Is("workbookPr") {
+                self.has1904 = isTrue(from.AttributeOr("date1904", ""))
+            }
+            if !from.Is("sheet") continue
+            const id = attributeNamed(from, "id") else {
+                return .Err(damaged(part, "a sheet has no link"))
+            }
+            const target = links.at(id) else {
+                return .Err(damaged(part, "the link " + id + " is missing"))
+            }
+            self.sheets.Push(entry {
+                name = plainText(from.AttributeOr("name", ""))
+                part = target
+                isHidden = from.AttributeOr("state", "visible") != "visible"
+            })
+        }
+        .Ok
+    }
+
+    // Reads the texts that the sheets share.
+    fn readTexts(&self, links links) Result<void, Error> {
+        const part = links.of("sharedStrings") else {
+            return .Ok
+        }
+        if !self.hasPart(part) return .Ok
+        const data = self.part(part) else reason {
+            return .Err(reason)
+        }
+        var from = xmlstream.NewReader(data)
+        while true {
+            const isMore = child(&from, 0, part) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            if !from.Is("si") continue
+            const words = textIn(&from, part) else reason {
+                return .Err(reason)
+            }
+            self.texts.Push($words)
+        }
+        .Ok
+    }
+
+    // Reads the formats of numbers.
+    fn readStyles(&self, links links) Result<void, Error> {
+        const part = links.of("styles") else {
+            return .Ok
+        }
+        if !self.hasPart(part) return .Ok
+        const data = self.part(part) else reason {
+            return .Err(reason)
+        }
+        var codes = vec.NewMap<String>()
+        var from = xmlstream.NewReader(data)
+        while true {
+            const isMore = child(&from, 0, part) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            // These have the same elements inside, but no cell uses them.
+            if from.Is("cellStyleXfs") || from.Is("dxfs") {
+                skip(&from, part) else reason {
+                    return .Err(reason)
+                }
+                continue
+            }
+            if from.Is("numFmt") {
+                const id = from.AttributeOr("numFmtId", "")
+                const code = from.AttributeOr("formatCode", "")
+                discard codes.Set(text.Copy(id), text.Copy(code))
+            }
+            if from.Is("xf") {
+                self.addFormat(from.AttributeOr("numFmtId", "0"), codes)
+            }
+        }
+        .Ok
+    }
+
+    fn addFormat(&self, id String, codes vec.Map<String>) void {
+        const known = codes.At(id, copyText)
+        const code = known else {
+            self.keepFormat(usualFormat(numberIn(id, 0)))
+            return
+        }
+        self.keepFormat(code)
+    }
+
+    fn keepFormat(&self, code String) void {
+        self.meanings.Push(numberFor(meaningOf(code)))
+        var words = text.Copy(code)
+        if code == "General" {
+            words = ""
+        }
+        self.formats.Push($words)
+    }
+}
+
+fn numberFor(meaning meaning) u64 {
+    match meaning {
+        Number: 2
+        Moment: 4
+        Length: 5
+    }
+}
+
+// Reads the text of an element that may have parts with their own looks. What
+// tells how to say it is left out.
+fn textIn(
+    &from xmlstream.Reader,
+    part String
+) Result<String, Error> {
+    const depth = from.Depth()
+    var out = octets.New()
+    while true {
+        const isMore = child(&from, depth, part) else reason {
+            return .Err(reason)
+        }
+        if !isMore break
+        if from.Is("rPh") {
+            skip(&from, part) else reason {
+                return .Err(reason)
+            }
+            continue
+        }
+        if !from.Is("t") continue
+        from.AddInside(&out) else reason {
+            return .Err(damaged(part, xmlstream.Reason(reason)))
+        }
+    }
+    .Ok(plainText(wordsOf(out)))
+}
+
+// Replaces what stands for a character that XML cannot hold, such as
+// `_x000D_`.
+fn plainText(value String) String {
+    if !text.Contains(value, "_x") return text.Copy(value)
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = escapeAt(data, at) else {
+            out.Push(data.At(at))
+            at += 1
+            continue
+        }
+        out.PushCode(code)
+        at += 7
+    }
+    wordsOf(out)
+}
+
+// Reads `_x` with four digits and another `_` behind.
+fn escapeAt(data octets.Octets, start usize) Option<u64> {
+    if start + 7 > data.Len() || data.Big(start, 2) != 24440 return .None
+    if data.At(start + 6) != 95 return .None
+    const digits = wordsOf(data.Part(start + 2, start + 6))
+    const code = octets.FromHex(digits) else {
+        return .None
+    }
+    .Some(code.Big(0, 2))
+}
+
+// Returns a format that has a number but is written nowhere.
+fn usualFormat(id u64) String {
+    if id >= 14 && id <= 22 return dateFormat(id)
+    // These depend on the language, but they all are dates.
+    if id >= 27 && id <= 36 || id >= 50 && id <= 58 return "yyyy/m/d"
+    if id >= 45 && id <= 47 return timeFormat(id)
+    if id < 14 return numberFormat(id)
+    oddFormat(id)
+}
+
+fn oddFormat(id u64) String {
+    if id == 37 return "#,##0_);(#,##0)"
+    if id == 38 return "#,##0_);[Red](#,##0)"
+    if id == 39 return "#,##0.00_);(#,##0.00)"
+    if id == 40 return "#,##0.00_);[Red](#,##0.00)"
+    if id == 48 return "##0.0E+0"
+    if id == 49 return "@"
+    "General"
+}
+
+fn pick(names [String], index u64) String {
+    const at = usize.From(index)
+    if at >= len(names) return "General"
+    text.Copy(names[at])
+}
+
+// Returns the number of a format that every program knows, or zero.
+fn usualNumber(code String) u64 {
+    var id u64 = 1
+    while id < 50 {
+        const isLocal = id >= 27 && id <= 36
+        if !isLocal && usualFormat(id) == code return id
+        id += 1
+    }
+    0
+}
+
+fn numberFormat(id u64) String {
+    const names = [
+        "General", "0", "0.00", "#,##0", "#,##0.00",
+        "\"$\"#,##0_);(\"$\"#,##0)", "\"$\"#,##0_);[Red](\"$\"#,##0)",
+        "\"$\"#,##0.00_);(\"$\"#,##0.00)",
+        "\"$\"#,##0.00_);[Red](\"$\"#,##0.00)", "0%", "0.00%", "0.00E+00",
+        "# ?/?",
+        "# ??/??"
+    ]
+    pick(names, id)
+}
+
+fn dateFormat(id u64) String {
+    const names = [
+        "mm-dd-yy", "d-mmm-yy", "d-mmm", "mmm-yy", "h:mm AM/PM",
+        "h:mm:ss AM/PM", "h:mm", "h:mm:ss", "m/d/yy h:mm"
+    ]
+    pick(names, id - 14)
+}
+
+fn timeFormat(id u64) String {
+    const names = ["mm:ss", "[h]:mm:ss", "mm:ss.0"]
+    pick(names, id - 45)
+}

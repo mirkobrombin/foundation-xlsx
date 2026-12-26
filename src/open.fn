@@ -1,0 +1,203 @@
+package xlsx
+
+import octets
+import std.text
+import vec
+import zip
+
+// A workbook that was opened. Its sheets are read when they are asked for.
+struct File {
+    // Holds how many bytes a part of the workbook may have. A small file could
+    // fill the memory otherwise.
+    Limit u64
+    archive own zip.Reader
+    // Holds the parts by their names in small letters.
+    parts vec.Map<member>
+    sheets vec.Vec<entry>
+    texts vec.Vec<String>
+    // Hold what the styles say about numbers.
+    formats vec.Vec<String>
+    meanings vec.Words
+    has1904 bool
+
+    // Returns the names of all sheets in the order of their tabs.
+    fn Names(self) vec.Vec<String> {
+        var out = vec.New<String>()
+        self.sheets.Each(fn(at usize, one entry) void capture(&out) {
+            out.Push(text.Copy(one.name))
+        })
+        out
+    }
+
+    // Reads the sheet with a name. Large and small letters are the same.
+    fn Sheet(self, name String) Result<Sheet, Error> {
+        var index = self.sheets.Len()
+        const wanted = lowered(name)
+        self.sheets.Each(fn(at usize, one entry) void capture(wanted, &index) {
+            if lowered(one.name) == wanted {
+                index = at
+            }
+        })
+        if index == self.sheets.Len() {
+            return .Err(.Missing(name = text.Copy(name)))
+        }
+        self.SheetAt(index)
+    }
+
+    // Reads the sheet at a place, counted from zero.
+    fn SheetAt(self, index usize) Result<Sheet, Error> {
+        const found = self.sheets.At(index, copyEntry) else {
+            return .Err(.Missing(name = "at this place"))
+        }
+        const data = self.part(found.part) else reason {
+            return .Err(reason)
+        }
+        self.load(found, data)
+    }
+
+    // Returns the bytes of a part.
+    fn part(self, name String) Result<octets.Octets, Error> {
+        var found = octets.New()
+        var problem Option<Error> = .None
+        const isThere = self.parts.Visit(
+            lowered(name),
+            fn(one member) void capture(name, self, &found, &problem) {
+                match self.unpacked(name, one.file) {
+                    Ok(data): {
+                        found = data
+                    }
+                    Err(reason): {
+                        problem = .Some(reason)
+                    }
+                }
+            }
+        )
+        if !isThere return .Err(damaged(name, "it is missing"))
+        match problem {
+            Some(reason): .Err(reason)
+            None: .Ok(found)
+        }
+    }
+
+    fn unpacked(
+        self,
+        name String,
+        file zip.File
+    ) Result<octets.Octets, Error> {
+        if file.Size > self.Limit return .Err(.TooLarge(part = text.Copy(name)))
+        // Nothing can be compressed to less than a thousandth.
+        if file.Size / 1100 > file.CompressedSize {
+            return .Err(damaged(name, "its size is wrong"))
+        }
+        const data = self.archive.Open(file) else reason {
+            return .Err(damaged(name, zip.Describe(reason)))
+        }
+        .Ok(octets.FromBytes(data))
+    }
+
+    fn hasPart(self, name String) bool {
+        self.parts.Has(lowered(name))
+    }
+}
+
+// A part of the archive.
+struct member {
+    file own zip.File
+}
+
+// A sheet that is not read yet.
+struct entry {
+    name String
+    part String
+    isHidden bool
+}
+
+fn copyEntry(one entry) entry {
+    entry {
+        name = text.Copy(one.name)
+        part = text.Copy(one.part)
+        isHidden = one.isHidden
+    }
+}
+
+fn damaged(part String, reason String) Error {
+    .Damaged(what = part + ": " + reason)
+}
+
+// Returns a text with small letters, as names of parts and sheets are compared.
+fn lowered(value String) String {
+    var data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte >= 65 && byte <= 90 {
+            data.Set(at, byte + 32)
+        }
+        at += 1
+    }
+    wordsOf(data)
+}
+
+// Opens a workbook, which is a file with the ending `.xlsx` or `.xlsm`.
+fn Open(data octets.Octets) Result<File, Error> {
+    // Workbooks with a password and those of old programs begin like this.
+    if data.Len() > 8 && data.Big(0, 4) == 0xD0CF11E0 return .Err(.Locked)
+    const archive = zip.NewReader(data.Bytes()) else {
+        return .Err(.OtherKind)
+    }
+    var made = File {
+        Limit = 1000000000
+        archive = archive
+        parts = vec.NewMap<member>()
+        sheets = vec.New<entry>()
+        texts = vec.New<String>()
+        formats = vec.New<String>()
+        meanings = vec.NewWords()
+        has1904 = false
+    }
+    made.list() else reason {
+        return .Err(reason)
+    }
+    made.begin() else reason {
+        return .Err(reason)
+    }
+    .Ok(made)
+}
+
+methods File {
+    // Notes the names of all parts.
+    fn list(&self) Result<void, Error> {
+        while true {
+            const next = self.archive.Next() else {
+                return .Err(.OtherKind)
+            }
+            const file = next else {
+                break
+            }
+            const name = lowered(plainName(file.Name))
+            discard self.parts.Set($name, member { file = file })
+        }
+        .Ok
+    }
+
+    // Reads the parts that belong to all sheets.
+    fn begin(&self) Result<void, Error> {
+        if !self.hasPart("_rels/.rels") return .Err(.OtherKind)
+        const top = self.links("") else reason {
+            return .Err(reason)
+        }
+        const book = top.of("officeDocument") else {
+            return .Err(.OtherKind)
+        }
+        const links = self.links(book) else reason {
+            return .Err(reason)
+        }
+        self.readBook(book, links) else reason {
+            return .Err(reason)
+        }
+        self.readTexts(links) else reason {
+            return .Err(reason)
+        }
+        self.readStyles(links)
+    }
+}

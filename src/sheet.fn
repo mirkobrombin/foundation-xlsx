@@ -1,0 +1,375 @@
+package xlsx
+
+import datetime
+import octets
+import reals
+import std.format
+import std.text
+import vec
+import xmlstream
+
+// What a cell holds.
+enum Value {
+    // There is nothing.
+    Empty
+    // It is a text.
+    Text(words String)
+    // It is a number. Its format may show it as a percentage or an amount.
+    Number(value f64)
+    // It is true or false.
+    Bool(value bool)
+    // It is a day, or a moment of a day. Workbooks know no time zones, so this
+    // is a local time with the offset zero.
+    Moment(stamp datetime.Stamp)
+    // It is a time without a day, or tells how long something takes, in
+    // seconds.
+    Length(seconds f64)
+    // It is what stands there when a formula fails, such as `#DIV/0!`.
+    Fault(code String)
+}
+
+// How a cell looks.
+struct Style {
+    // Holds how a number is shown, such as `0.00`, `#,##0` or `yyyy-mm-dd`.
+    // When it is empty, the kind of the value decides.
+    Format String
+    // Tells whether the text is bold.
+    Bold bool
+    // Tells whether the text is italic.
+    Italic bool
+    // Holds the color of the text as six hexadecimal digits, or nothing.
+    Color String
+    // Holds the color behind the text in the same way.
+    Fill String
+    // Tells where the text stands: `left`, `center`, `right` or nothing.
+    Align String
+    // Tells whether a long text goes on in a new line in the same cell.
+    Wrap bool
+    // Tells whether there are thin lines around the cell.
+    Border bool
+
+    // Returns the same style again.
+    fn Copy(self) Style {
+        Style {
+            Format = text.Copy(self.Format)
+            Bold = self.Bold
+            Italic = self.Italic
+            Color = text.Copy(self.Color)
+            Fill = text.Copy(self.Fill)
+            Align = text.Copy(self.Align)
+            Wrap = self.Wrap
+            Border = self.Border
+        }
+    }
+
+    // Two styles with the same key look the same.
+    fn key(self) String {
+        const flags = format.Bool(self.Bold) + format.Bool(self.Italic) +
+            format.Bool(self.Wrap) + format.Bool(self.Border)
+        flags + "|" + self.Color + "|" + self.Fill + "|" + self.Align + "|" +
+            self.Format
+    }
+}
+
+fn isColor(value String) bool {
+    if value == "" return true
+    text.ByteLen(value) == 6 && octets.FromHex(value).IsSome()
+}
+
+fn isAlign(value String) bool {
+    value == "" || value == "left" || value == "center" || value == "right"
+}
+
+// Returns the usual style, to change what matters in it.
+fn PlainStyle() Style {
+    Style {
+        Format = ""
+        Bold = false
+        Italic = false
+        Color = ""
+        Fill = ""
+        Align = ""
+        Wrap = false
+        Border = false
+    }
+}
+
+// A row with its cells from left to right. Each cell has its column, the kind
+// of its value, where the value is, its style, and its formula. The last two
+// count from one.
+struct line {
+    row usize
+    cells vec.Rows
+}
+
+// The width of some columns next to each other.
+struct width {
+    first usize
+    last usize
+    size f64
+}
+
+// A sheet of a workbook in the memory. Only cells that hold something take
+// room.
+struct Sheet {
+    // Holds the name on the tab.
+    Name String
+    // Tells whether the sheet is hidden from people.
+    IsHidden bool
+    // Counts the rows at the top that stay when people go down.
+    FrozenRows usize
+    // Counts the columns at the left that stay when people go to the right.
+    FrozenColumns usize
+    lines vec.Vec<line>
+    words vec.Vec<String>
+    numbers vec.Floats
+    styles vec.Vec<Style>
+    styleKeys vec.Map<u64>
+    merged vec.Vec<Area>
+    widths vec.Vec<width>
+    filter String
+    columns usize
+    problem String
+
+    // Counts the rows up to the last one with something in it.
+    fn Rows(self) usize {
+        if self.lines.IsEmpty() return 0
+        var last usize = 0
+        const end = self.lines.Len() - 1
+        self.lines.Visit(end, fn(one line) void capture(&last) {
+            last = one.row
+        })
+        last + 1
+    }
+
+    // Counts the columns up to the last one with something in it.
+    fn Columns(self) usize {
+        self.columns
+    }
+
+    // Returns what a cell holds. Rows and columns count from zero, and every
+    // cell that nothing was put in is empty.
+    fn At(self, row usize, column usize) Value {
+        const found = self.find(row, column)
+        self.valueOf(found.kind, found.place)
+    }
+
+    // Returns what a cell holds by its name, such as `B3`. There is nothing in
+    // a cell with a name that is wrong.
+    fn Value(self, name String) Value {
+        const place = PlaceOf(name) else {
+            return .Empty
+        }
+        self.At(place.Row, place.Column)
+    }
+
+    // Returns what a cell holds in words: numbers with the digits they need,
+    // moments as `2026-12-25T09:30:00`, and nothing for an empty cell. The
+    // format does not count.
+    fn Words(self, row usize, column usize) String {
+        InWords(self.At(row, column))
+    }
+
+    // Returns the formula of a cell without the `=` at its start.
+    fn Formula(self, row usize, column usize) Option<String> {
+        const found = self.find(row, column)
+        if found.formula == 0 return .None
+        .Some(self.wordAt(found.formula - 1))
+    }
+
+    // Returns how a cell looks. Only the format is known in a sheet that was
+    // read.
+    fn Style(self, row usize, column usize) Style {
+        const found = self.find(row, column)
+        const plain = PlainStyle()
+        if found.style == 0 return plain
+        const index = usize.From(found.style - 1)
+        const style = self.styles.At(index, fn(one Style) Style {
+            one.Copy()
+        }) else {
+            return plain
+        }
+        style
+    }
+
+    // Goes through all cells that hold something, row by row, with the row and
+    // the column.
+    fn Each(self, visit fn(usize, usize, Value) void) void {
+        self.lines.Each(fn(at usize, one line) void capture(self, visit) {
+            var index usize = 0
+            while index < one.cells.Len() {
+                const kind = one.cells.At(index, 1)
+                const place = usize.From(one.cells.At(index, 2))
+                const column = usize.From(one.cells.At(index, 0))
+                visit(one.row, column, self.valueOf(kind, place))
+                index += 1
+            }
+        })
+    }
+
+    // Puts a value into a cell. What was there goes away, but the formula and
+    // the style stay. A sheet that is wrong somewhere, because a row is past
+    // the last one or a number is not finite, cannot be written then.
+    fn Put(&self, row usize, column usize, value Value) void {
+        if !self.isInside(row, column) return
+        const held = self.hold(value)
+        self.change(row, column, fn(
+                &cells vec.Rows,
+                at usize
+            ) void capture(held) {
+                cells.Set(at, 1, held.kind)
+                cells.Set(at, 2, u64.From(held.place))
+            })
+    }
+
+    // Puts a value into a cell with a name such as `B3`.
+    fn Set(&self, name String, value Value) void {
+        const place = PlaceOf(name) else {
+            self.fail("there is no cell " + name)
+            return
+        }
+        self.Put(place.Row, place.Column, value)
+    }
+
+    // Gives a cell a formula, such as `SUM(A1:A9)`. Nothing is calculated here:
+    // programs do that when they open the workbook, and the value that was put
+    // into the cell is what others see until then.
+    fn PutFormula(&self, row usize, column usize, formula String) void {
+        if !self.isInside(row, column) return
+        var words = text.Copy(formula)
+        if text.StartsWith(formula, "=") {
+            const data = octets.FromText(formula)
+            words = wordsOf(data.Part(1, data.Len()))
+        }
+        const place = self.words.Len() + 1
+        self.words.Push($words)
+        self.change(row, column, fn(
+                &cells vec.Rows,
+                at usize
+            ) void capture(place) {
+                cells.Set(at, 4, u64.From(place))
+            })
+    }
+
+    // Changes how a cell looks.
+    fn PutStyle(&self, row usize, column usize, style Style) void {
+        if !self.isInside(row, column) return
+        if !isColor(style.Color) || !isColor(style.Fill) {
+            self.fail("a color does not have six hexadecimal digits")
+        }
+        if !isAlign(style.Align) {
+            self.fail("text cannot stand at " + style.Align)
+        }
+        if !xmlstream.IsWritable(style.Format) {
+            self.fail("a format has a character that cannot be written")
+        }
+        const index = self.styleIndex(style)
+        self.change(row, column, fn(
+                &cells vec.Rows,
+                at usize
+            ) void capture(index) {
+                cells.Set(at, 3, index)
+            })
+    }
+
+    // Changes how all cells of a block look, such as `A1:C1`.
+    fn SetStyle(&self, area String, style Style) void {
+        const block = AreaOf(area) else {
+            self.fail("there is no block " + area)
+            return
+        }
+        var row = block.First.Row
+        while row <= block.Last.Row {
+            var column = block.First.Column
+            while column <= block.Last.Column {
+                self.PutStyle(row, column, style)
+                column += 1
+            }
+            row += 1
+        }
+    }
+
+    // Makes one large cell of a block. Only the value of its first cell shows.
+    fn Merge(&self, area String) void {
+        const block = AreaOf(area) else {
+            self.fail("there is no block " + area)
+            return
+        }
+        self.merged.Push(block)
+    }
+
+    // Returns the names of the blocks that are one large cell.
+    fn Merged(self) vec.Vec<String> {
+        var out = vec.New<String>()
+        self.merged.Each(fn(at usize, one Area) void capture(&out) {
+            out.Push(one.Name())
+        })
+        out
+    }
+
+    // Makes a column wide enough for this many digits.
+    fn SetWidth(&self, column usize, size f64) void {
+        if !self.isInside(0, column) return
+        self.widths.Push(width { first = column last = column size = size })
+    }
+
+    // Returns for how many digits a column is wide enough, when the sheet
+    // tells.
+    fn Width(self, column usize) Option<f64> {
+        var out Option<f64> = .None
+        self.widths.Each(fn(at usize, one width) void capture(column, &out) {
+            if one.first <= column && column <= one.last {
+                out = .Some(one.size)
+            }
+        })
+        out
+    }
+
+    // Puts buttons to filter and sort on the first row of a block.
+    fn Filter(&self, area String) void {
+        const block = AreaOf(area) else {
+            self.fail("there is no block " + area)
+            return
+        }
+        self.filter = block.Name()
+    }
+}
+
+// Begins a sheet with nothing in it.
+fn NewSheet(name String) Sheet {
+    Sheet {
+        Name = text.Copy(name)
+        IsHidden = false
+        FrozenRows = 0
+        FrozenColumns = 0
+        lines = vec.New<line>()
+        words = vec.New<String>()
+        numbers = vec.NewFloats()
+        styles = vec.New<Style>()
+        styleKeys = vec.NewMap<u64>()
+        merged = vec.New<Area>()
+        widths = vec.New<width>()
+        filter = ""
+        columns = 0
+        problem = ""
+    }
+}
+
+// Returns a value in words, with nothing for an empty one.
+fn InWords(value Value) String {
+    match value {
+        Empty: ""
+        Text(words): text.Copy(words)
+        Number(value): reals.Shortest(value)
+        Bool(value): format.Bool(value)
+        Moment(stamp): withoutZone(stamp.Text())
+        Length(seconds): reals.Shortest(seconds)
+        Fault(code): text.Copy(code)
+    }
+}
+
+fn withoutZone(words String) String {
+    if !text.EndsWith(words, "Z") return text.Copy(words)
+    const data = octets.FromText(words)
+    wordsOf(data.Part(0, data.Len() - 1))
+}

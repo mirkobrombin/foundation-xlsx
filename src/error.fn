@@ -1,0 +1,31 @@
+package xlsx
+
+import std.text
+
+// Tells why a workbook could not be read or written.
+enum Error {
+    // The bytes are no workbook of this kind.
+    OtherKind
+    // The workbook has a password, or it is an old one with the ending `.xls`.
+    Locked
+    // A part of the workbook is damaged. It is named with what is wrong.
+    Damaged(what String)
+    // There is no sheet with this name.
+    Missing(name String)
+    // A part of the workbook has more bytes than the limit.
+    TooLarge(part String)
+    // A sheet cannot be written like this.
+    Unwritable(reason String)
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        OtherKind: "this is not a workbook"
+        Locked: "the workbook has a password or is in an old format"
+        Damaged(what): "the workbook is damaged, " + what
+        Missing(name): "there is no sheet named " + name
+        TooLarge(part): part + " is too large"
+        Unwritable(reason): text.Copy(reason)
+    }
+}

@@ -1,0 +1,154 @@
+package xlsx
+
+import octets
+import std.format
+
+// How far a formula is moved.
+struct shift {
+    rows i64
+    columns i64
+}
+
+@total
+fn isWordByte(byte u64) bool {
+    isLetter(byte) || isDigit(byte) || byte == 95 || byte == 46 ||
+        byte == 36 || byte == 92 || byte >= 128
+}
+
+// Returns a formula as it is when it is copied to another cell: references
+// without a `$` move along.
+fn moved(formula String, by shift) String {
+    const data = octets.FromText(formula)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const end = tokenEnd(data, at)
+        const isWord = isWordByte(data.At(at))
+        if isWord && !isOtherWord(data, at, end) {
+            at = addMoved(&out, data, at, end, by)
+        } else {
+            out.AddPart(data, at, end)
+            at = end
+        }
+    }
+    wordsOf(out)
+}
+
+// Returns the end of a word, a quoted text, something in brackets, or a single
+// sign.
+fn tokenEnd(data octets.Octets, start usize) usize {
+    const byte = data.At(start)
+    if byte == 34 || byte == 39 return quoteEnd(data, start, byte)
+    if byte == 91 return bracketEnd(data, start)
+    var at = start
+    while at < data.Len() && isWordByte(data.At(at)) {
+        at += 1
+    }
+    if at == start return start + 1
+    at
+}
+
+fn quoteEnd(data octets.Octets, start usize, quote u64) usize {
+    var at = start + 1
+    while at < data.Len() {
+        if data.At(at) == quote {
+            if at + 1 >= data.Len() || data.At(at + 1) != quote return at + 1
+            at += 1
+        }
+        at += 1
+    }
+    data.Len()
+}
+
+fn bracketEnd(data octets.Octets, start usize) usize {
+    var depth = 0
+    var at = start
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte == 91 {
+            depth += 1
+        }
+        if byte == 93 {
+            depth -= 1
+        }
+        at += 1
+        if depth == 0 return at
+    }
+    at
+}
+
+// Tells whether a word is the name of a function or a sheet, which may look
+// like a cell, as `LOG10(` and `Q1!` do.
+fn isOtherWord(data octets.Octets, start usize, end usize) bool {
+    if end < data.Len() && (data.At(end) == 40 || data.At(end) == 33) {
+        return true
+    }
+    // A word in front of brackets is a table, and one behind them a sheet.
+    if end < data.Len() && data.At(end) == 91 return true
+    false
+}
+
+// Adds a word, moved when it is a reference, and returns the place behind.
+fn addMoved(
+    &out octets.Octets,
+    data octets.Octets,
+    start usize,
+    end usize,
+    by shift
+) usize {
+    const first = refAt(data, start)
+    if first.end == end && first.hasColumn && first.hasRow {
+        out.AddText(movedCell(first, by))
+        return end
+    }
+    // Whole rows and columns stand on both sides of a colon.
+    const isWhole = first.end == end && first.hasColumn != first.hasRow
+    if isWhole && end < data.Len() && data.At(end) == 58 {
+        const last = refAt(data, end + 1)
+        const isLast = last.hasColumn == first.hasColumn &&
+            last.hasRow == first.hasRow
+        if isLast && isEnd(data, last.end) {
+            out.AddText(movedCell(first, by) + ":" + movedCell(last, by))
+            return last.end
+        }
+    }
+    out.AddPart(data, start, end)
+    end
+}
+
+fn isEnd(data octets.Octets, at usize) bool {
+    at >= data.Len() || !isWordByte(data.At(at))
+}
+
+// Moves a number, and goes on at the other side of the sheet past its edge.
+fn movedBy(place usize, by i64, most usize) usize {
+    const whole = signedOf(place) + by
+    const size = signedOf(most)
+    const inside = ((whole % size) + size) % size
+    usize.From(octets.Unsigned(inside))
+}
+
+fn signedOf(value usize) i64 {
+    octets.Signed(u64.From(value))
+}
+
+fn movedCell(cell ref, by shift) String {
+    var out = ""
+    if cell.hasColumn {
+        var column = cell.column
+        if cell.isColumnFixed {
+            out = "$"
+        } else {
+            column = movedBy(column, by.columns, MostColumns())
+        }
+        out += ColumnName(column)
+    }
+    if !cell.hasRow return out
+    var row = cell.row
+    if cell.isRowFixed {
+        out += "$"
+    } else {
+        row = movedBy(row, by.rows, MostRows())
+    }
+    out + format.Usize(row + 1)
+}

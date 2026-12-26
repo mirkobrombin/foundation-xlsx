@@ -1,0 +1,232 @@
+package xlsx
+
+import std.text
+import vec
+
+// What is known about a cell. All is zero when there is none.
+struct cell {
+    kind u64
+    place usize
+    style u64
+    formula usize
+}
+
+// Where a value is held, and its kind: 1 for a text, 2 for a number, 3 for true
+// or false, 4 for a moment, 5 for a length and 6 for a fault.
+struct held {
+    kind u64
+    place usize
+}
+
+fn copyText(value String) String {
+    text.Copy(value)
+}
+
+// Finds a column in a row, or the place where it belongs.
+fn columnPlace(cells vec.Rows, column usize) usize {
+    var low usize = 0
+    var high = cells.Len()
+    while low < high {
+        const middle = low + (high - low) / 2
+        if usize.From(cells.At(middle, 0)) < column {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+fn hasColumn(cells vec.Rows, at usize, column usize) bool {
+    at < cells.Len() && usize.From(cells.At(at, 0)) == column
+}
+
+// Makes room for a new cell at a place.
+fn insertCell(&cells vec.Rows, place usize, column usize) void {
+    var at = cells.Add()
+    while at > place {
+        var field usize = 0
+        while field < 5 {
+            const before = cells.At(at - 1, field)
+            cells.Set(at, field, before)
+            field += 1
+        }
+        at -= 1
+    }
+    cells.Set(place, 0, u64.From(column))
+    var field usize = 1
+    while field < 5 {
+        cells.Set(place, field, 0)
+        field += 1
+    }
+}
+
+methods Sheet {
+    // Finds a row, or the place where it belongs.
+    fn linePlace(self, row usize) usize {
+        var low usize = 0
+        var high = self.lines.Len()
+        while low < high {
+            const middle = low + (high - low) / 2
+            var found usize = 0
+            self.lines.Visit(middle, fn(one line) void capture(&found) {
+                found = one.row
+            })
+            if found < row {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        low
+    }
+
+    fn hasLine(self, at usize, row usize) bool {
+        var isThere = false
+        self.lines.Visit(at, fn(one line) void capture(row, &isThere) {
+            isThere = one.row == row
+        })
+        isThere
+    }
+
+    fn find(self, row usize, column usize) cell {
+        var out = cell { kind = 0 place = 0 style = 0 formula = 0 }
+        const at = self.linePlace(row)
+        if !self.hasLine(at, row) return out
+        self.lines.Visit(at, fn(one line) void capture(column, &out) {
+            const place = columnPlace(one.cells, column)
+            if hasColumn(one.cells, place, column) {
+                out.kind = one.cells.At(place, 1)
+                out.place = usize.From(one.cells.At(place, 2))
+                out.style = one.cells.At(place, 3)
+                out.formula = usize.From(one.cells.At(place, 4))
+            }
+        })
+        out
+    }
+
+    // Changes a cell, which is made when it is not there.
+    fn change(
+        &self,
+        row usize,
+        column usize,
+        apply fn(&vec.Rows, usize) void
+    ) void {
+        const at = self.placeFor(row)
+        if !self.hasLine(at, row) {
+            self.lines.Insert(at, line { row = row cells = vec.NewRows(5) })
+        }
+        self.lines.Edit(at, fn(&one line) void capture(column, apply) {
+            const place = columnPlace(one.cells, column)
+            if !hasColumn(one.cells, place, column) {
+                insertCell(&one.cells, place, column)
+            }
+            apply(&one.cells, place)
+        })
+        if column >= self.columns {
+            self.columns = column + 1
+        }
+    }
+
+    // Finds a row, or the place where it belongs. Most sheets are filled from
+    // the top to the bottom, so the last row is looked at first.
+    fn placeFor(self, row usize) usize {
+        const count = self.Rows()
+        if row >= count return self.lines.Len()
+        if row + 1 == count return self.lines.Len() - 1
+        self.linePlace(row)
+    }
+
+    fn isInside(&self, row usize, column usize) bool {
+        if row < MostRows() && column < MostColumns() return true
+        self.fail("a cell is outside of the sheet")
+        false
+    }
+
+    fn fail(&self, message String) void {
+        if self.problem == "" {
+            self.problem = text.Copy(message)
+        }
+    }
+
+    fn wordAt(self, index usize) String {
+        const out = self.words.At(index, copyText) else {
+            return ""
+        }
+        out
+    }
+
+    fn valueOf(self, kind u64, place usize) Value {
+        if kind == 1 return .Text(words = self.wordAt(place))
+        if kind == 2 return .Number(value = self.numbers.At(place))
+        if kind == 3 return .Bool(value = place == 1)
+        if kind == 4 {
+            return .Moment(stamp = stampOf(self.numbers.At(place)))
+        }
+        if kind == 5 {
+            return .Length(seconds = self.numbers.At(place) * 86400.0)
+        }
+        if kind == 6 return .Fault(code = self.wordAt(place))
+        .Empty
+    }
+
+    fn holdWords(&self, kind u64, words String) held {
+        const place = self.words.Len()
+        self.words.Push(text.Copy(words))
+        held { kind = kind place = place }
+    }
+
+    fn holdNumber(&self, kind u64, value f64) held {
+        if value - value != 0.0 {
+            self.fail("a number is not finite")
+        }
+        const place = self.numbers.Len()
+        self.numbers.Push(value)
+        held { kind = kind place = place }
+    }
+
+    fn hold(&self, value Value) held {
+        match value {
+            Empty: held { kind = 0 place = 0 }
+            Text(words): self.holdWords(1, words)
+            Number(value): self.holdNumber(2, value)
+            Bool(value): held { kind = 3 place = numberOf(value) }
+            Moment(stamp): self.holdNumber(4, serialOf(stamp))
+            Length(seconds): self.holdNumber(5, seconds / 86400.0)
+            Fault(code): self.holdWords(6, code)
+        }
+    }
+
+    // Gives a cell the style with a number, counted from one.
+    fn number(&self, row usize, column usize, style usize) void {
+        self.change(row, column, fn(
+                &cells vec.Rows,
+                at usize
+            ) void capture(style) {
+                cells.Set(at, 3, u64.From(style))
+            })
+    }
+
+    // Returns the number of a style, counted from one.
+    fn styleIndex(&self, style Style) u64 {
+        const key = style.key()
+        const known = self.styleKeys.At(key, fn(one u64) u64 {
+            one
+        })
+        match known {
+            Some(index): {
+                return index
+            }
+            None: {}
+        }
+        self.styles.Push(style.Copy())
+        const index = u64.From(self.styles.Len())
+        discard self.styleKeys.Set($key, index)
+        index
+    }
+}
+
+fn numberOf(value bool) usize {
+    if value return 1
+    0
+}

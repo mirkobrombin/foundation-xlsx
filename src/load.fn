@@ -1,0 +1,358 @@
+package xlsx
+
+import datetime
+import octets
+import reals
+import std.parse
+import std.text
+import vec
+import xmlstream
+
+// What is read of one cell before its value is known.
+struct raw {
+    row usize
+    column usize
+    kind String
+    style usize
+    value String
+    hasValue bool
+    formula String
+}
+
+// A formula that other cells copy, and where it stands.
+struct shared {
+    row usize
+    column usize
+    formula String
+}
+
+// What is known while a sheet is read.
+struct loader {
+    sheet Sheet
+    part String
+    // Hold the place where the next cell is when it does not tell.
+    row usize
+    column usize
+    formulas vec.Map<shared>
+}
+
+methods File {
+    fn load(self, entry entry, data octets.Octets) Result<Sheet, Error> {
+        var to = loader {
+            sheet = NewSheet(entry.name)
+            part = text.Copy(entry.part)
+            row = 0
+            column = 0
+            formulas = vec.NewMap<shared>()
+        }
+        to.sheet.IsHidden = entry.isHidden
+        self.formats.Each(fn(at usize, code String) void capture(&to) {
+            var style = PlainStyle()
+            style.Format = text.Copy(code)
+            to.sheet.styles.Push($style)
+        })
+        var from = xmlstream.NewReader(data)
+        while true {
+            const isMore = child(&from, 0, entry.part) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            if from.Is("c") {
+                self.readCell(&to, &from) else reason {
+                    return .Err(reason)
+                }
+                continue
+            }
+            if from.Is("row") {
+                to.row = usize.From(numberOr(from, "r", u64.From(to.row) + 1))
+                to.column = 0
+                continue
+            }
+            // Neither what other people see nor what programs add counts.
+            if from.Is("customSheetViews") || from.Is("extLst") {
+                skip(&from, entry.part) else reason {
+                    return .Err(reason)
+                }
+                continue
+            }
+            to.note(from)
+        }
+        .Ok(replace to.sheet with NewSheet(""))
+    }
+
+    fn readCell(
+        self,
+        &to loader,
+        &from xmlstream.Reader
+    ) Result<void, Error> {
+        const place = to.placeOf(from) else {
+            return .Err(damaged(to.part, "a cell has a wrong name"))
+        }
+        var cell = raw {
+            row = place.Row
+            column = place.Column
+            kind = from.AttributeOr("t", "n")
+            style = usize.From(numberOr(from, "s", 0))
+            value = ""
+            hasValue = false
+            formula = ""
+        }
+        const depth = from.Depth()
+        while true {
+            const isMore = child(&from, depth, to.part) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            to.readPart(&from, &cell) else reason {
+                return .Err(reason)
+            }
+        }
+        self.finish(&to, cell)
+    }
+
+    // Puts a cell into the sheet.
+    fn finish(self, &to loader, cell raw) Result<void, Error> {
+        if cell.hasValue {
+            const value = self.valueOf(cell) else reason {
+                return .Err(damaged(to.part, reason))
+            }
+            to.sheet.Put(cell.row, cell.column, value)
+        }
+        if cell.formula != "" {
+            to.sheet.PutFormula(cell.row, cell.column, cell.formula)
+        }
+        const isThere = cell.hasValue || cell.formula != ""
+        if isThere && self.hasFormat(cell.style) {
+            to.sheet.number(cell.row, cell.column, cell.style + 1)
+        }
+        .Ok
+    }
+
+    // Tells whether a style is more than the usual one, which needs no room.
+    fn hasFormat(self, style usize) bool {
+        var out = false
+        self.formats.Visit(style, fn(code String) void capture(&out) {
+            out = code != ""
+        })
+        out
+    }
+
+    fn valueOf(self, cell raw) Result<Value, String> {
+        if cell.kind == "s" return self.sharedText(cell.value)
+        if cell.kind == "is" return .Ok(.Text(words = text.Copy(cell.value)))
+        if cell.kind == "str" || cell.kind == "inlineStr" {
+            return .Ok(.Text(words = plainText(cell.value)))
+        }
+        const words = trimmed(cell.value)
+        if cell.kind == "b" return .Ok(.Bool(value = isTrue(words)))
+        if cell.kind == "e" return .Ok(.Fault(code = words))
+        if cell.kind == "d" return .Ok(momentIn(words))
+        if words == "" return .Ok(.Empty)
+        const number = parse.F64(words) else {
+            return .Ok(.Text(words = text.Copy(cell.value)))
+        }
+        .Ok(self.meant(number, cell.style))
+    }
+
+    fn sharedText(self, value String) Result<Value, String> {
+        const words = trimmed(value)
+        if words == "" return .Ok(.Empty)
+        const index = parse.U64(words) else {
+            return .Err("a cell has no text")
+        }
+        const found = self.texts.At(usize.From(index), copyText) else {
+            return .Err("a cell has the text " + words + ", which is missing")
+        }
+        .Ok(.Text(words = found))
+    }
+
+    // Returns what a number means with a style.
+    fn meant(self, number f64, style usize) Value {
+        var meaning u64 = 2
+        if style < self.meanings.Len() {
+            meaning = self.meanings.At(style)
+        }
+        if meaning == 2 return .Number(value = number)
+        if meaning == 4 && number >= 1.0 || meaning == 4 && self.has1904 {
+            var days = number
+            if self.has1904 {
+                days += 1462.0
+            }
+            if isDay(days) return .Moment(stamp = stampOf(days))
+            return .Number(value = number)
+        }
+        .Length(seconds = roundedSeconds(number * 86400.0))
+    }
+}
+
+// Days are kept with about sixteen digits, so that seconds are a little off.
+fn roundedSeconds(value f64) f64 {
+    reals.Rounded(value * 1000000.0) / 1000000.0
+}
+
+fn trimmed(value String) String {
+    const data = octets.FromText(value)
+    var start usize = 0
+    var end = data.Len()
+    while start < end && data.At(start) <= 32 {
+        start += 1
+    }
+    while end > start && data.At(end - 1) <= 32 {
+        end -= 1
+    }
+    wordsOf(data.Part(start, end))
+}
+
+// Reads a date as ISO 8601 has it, with or without a time.
+fn momentIn(value String) Value {
+    var words = text.Copy(value)
+    const hasTime = text.Contains(words, ":")
+    const hasDay = text.Contains(words, "T") || !hasTime
+    if !hasDay {
+        words = "1970-01-01T" + words
+    }
+    if !hasTime {
+        words += "T00:00:00"
+    }
+    if !text.EndsWith(words, "Z") {
+        words += "Z"
+    }
+    const stamp = datetime.ParseRFC3339(words) else {
+        return .Text(words = text.Copy(value))
+    }
+    if !hasDay {
+        const rest = reals.Of(stamp.Nanosecond) / 1000000000.0
+        return .Length(seconds = reals.Of(stamp.Unix) + rest)
+    }
+    .Moment(stamp = stamp)
+}
+
+methods loader {
+    // Returns where a cell is, and goes to the next one.
+    fn placeOf(&self, from xmlstream.Reader) Option<Place> {
+        var place = Place { Row = 0 Column = self.column }
+        if self.row > 0 {
+            place.Row = self.row - 1
+        }
+        match from.Attribute("r") {
+            Some(name): {
+                const found = PlaceOf(name) else {
+                    return .None
+                }
+                place.Row = found.Row
+                place.Column = found.Column
+            }
+            None: {}
+        }
+        if place.Row >= MostRows() || place.Column >= MostColumns() {
+            return .None
+        }
+        self.column = place.Column + 1
+        .Some(place)
+    }
+
+    // Reads the value or the formula of a cell.
+    fn readPart(
+        &self,
+        &from xmlstream.Reader,
+        &cell raw
+    ) Result<void, Error> {
+        if from.Is("is") {
+            const words = textIn(&from, self.part) else reason {
+                return .Err(reason)
+            }
+            cell.value = words
+            cell.hasValue = true
+            // The text is plain already.
+            cell.kind = "is"
+            return .Ok
+        }
+        const isValue = from.Is("v")
+        if !isValue && !from.Is("f") return skip(&from, self.part)
+        const isShared = !isValue && from.AttributeOr("t", "") == "shared"
+        const group = from.AttributeOr("si", "")
+        const words = from.Inside() else reason {
+            return .Err(damaged(self.part, xmlstream.Reason(reason)))
+        }
+        if isValue {
+            // A text next to it says the same.
+            if cell.kind != "is" {
+                cell.value = words
+                cell.hasValue = true
+            }
+            return .Ok
+        }
+        cell.formula = plainText(words)
+        if isShared {
+            self.share(&cell, group)
+        }
+        .Ok
+    }
+
+    // Keeps a formula for others, or takes the one that was kept.
+    fn share(&self, &cell raw, group String) void {
+        if cell.formula != "" {
+            discard self.formulas.Set(text.Copy(group), shared {
+                row = cell.row
+                column = cell.column
+                formula = text.Copy(cell.formula)
+            })
+            return
+        }
+        const row = signedOf(cell.row)
+        const column = signedOf(cell.column)
+        var words = ""
+        self.formulas.Visit(group, fn(one shared) void capture(
+                row,
+                column,
+                &words
+            ) {
+                words = moved(one.formula, shift {
+                    rows = row - signedOf(one.row)
+                    columns = column - signedOf(one.column)
+                })
+            })
+        cell.formula = words
+    }
+
+    // Notes what is around the cells.
+    fn note(&self, from xmlstream.Reader) void {
+        if from.Is("mergeCell") {
+            self.sheet.Merge(from.AttributeOr("ref", ""))
+        }
+        if from.Is("autoFilter") {
+            self.sheet.Filter(from.AttributeOr("ref", ""))
+        }
+        if from.Is("col") {
+            self.noteWidth(from)
+        }
+        const state = from.AttributeOr("state", "")
+        const isFrozen = text.StartsWith(state, "frozen")
+        if from.Is("pane") && isFrozen {
+            self.sheet.FrozenRows = wholeOf(from.AttributeOr("ySplit", "0"))
+            self.sheet.FrozenColumns = wholeOf(from.AttributeOr("xSplit", "0"))
+        }
+    }
+
+    fn noteWidth(&self, from xmlstream.Reader) void {
+        const first = numberOr(from, "min", 0)
+        const last = numberOr(from, "max", 0)
+        const size = parse.F64(from.AttributeOr("width", "")) else {
+            return
+        }
+        if first == 0 || last < first || last > u64.From(MostColumns()) return
+        self.sheet.widths.Push(width {
+            first = usize.From(first - 1)
+            last = usize.From(last - 1)
+            size = size
+        })
+    }
+}
+
+fn wholeOf(value String) usize {
+    const number = parse.F64(value) else {
+        return 0
+    }
+    if number < 0.0 || number > 1048576.0 return 0
+    usize.From(octets.Unsigned(reals.Whole(number)))
+}

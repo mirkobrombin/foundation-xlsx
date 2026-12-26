@@ -1,0 +1,111 @@
+package xlsx
+
+import datetime
+import octets
+import reals
+
+// Tells what a number means because of its format.
+enum meaning {
+    Number
+    // It counts days since 1900.
+    Moment
+    // It counts days too, but it tells how long something takes.
+    Length
+}
+
+fn isPlain(meaning meaning) bool {
+    match meaning {
+        Number: true
+        _: false
+    }
+}
+
+// Tells what numbers with a format are. Only the part for numbers above zero
+// counts.
+fn meaningOf(code String) meaning {
+    const data = octets.FromText(code)
+    var at usize = 0
+    while at < data.Len() && data.At(at) != 59 {
+        const byte = data.At(at)
+        if byte == 91 {
+            if isElapsed(data, at) return .Length
+            at = bracketEnd(data, at)
+            continue
+        }
+        if isPart(byte) return .Moment
+        at = afterSign(data, at)
+    }
+    .Number
+}
+
+// Tells whether a letter stands for a part of a date or a time.
+@total
+fn isPart(byte u64) bool {
+    var small = byte
+    if byte >= 65 && byte <= 90 {
+        small = byte + 32
+    }
+    small == 100 || small == 104 || small == 109 || small == 115 ||
+        small == 121
+}
+
+// Returns the place behind a sign, with all that has no meaning after it.
+fn afterSign(data octets.Octets, at usize) usize {
+    const byte = data.At(at)
+    if byte == 34 {
+        const end = data.Find(34, at + 1) else {
+            return data.Len()
+        }
+        return end + 1
+    }
+    if byte == 92 || byte == 95 || byte == 42 return at + 2
+    at + 1
+}
+
+// Tells whether there is `[h]`, `[mm]` or `[s]` at a place.
+fn isElapsed(data octets.Octets, start usize) bool {
+    var at = start + 1
+    if at >= data.Len() return false
+    const first = data.At(at) % 32
+    if first != 8 && first != 13 && first != 19 return false
+    while at < data.Len() && data.At(at) != 93 {
+        if data.At(at) % 32 != first || !isLetter(data.At(at)) return false
+        at += 1
+    }
+    true
+}
+
+// Returns the moment that a number of days stands for. Excel believes that
+// 1900 was a leap year, so the days before March of that year are one off.
+fn stampOf(serial f64) datetime.Stamp {
+    var days = reals.Floor(serial)
+    const rest = reals.Whole(reals.Rounded((serial - days) * 86400000.0))
+    if days < 60.0 {
+        days += 1.0
+    }
+    // The first of January 1970 has the number 25569.
+    const seconds = (reals.Whole(days) - 25569) * 86400 + rest / 1000
+    datetime.Stamp {
+        Unix = seconds
+        Nanosecond = rest % 1000 * 1000000
+        Offset = 0
+    }
+}
+
+// Returns the number for the local time of a moment.
+fn serialOf(stamp datetime.Stamp) f64 {
+    const local = stamp.Unix + stamp.Offset
+    const days = stamp.Date().Days()
+    var whole = days + 25569
+    if whole < 61 {
+        whole -= 1
+    }
+    const rest = reals.Of(local - days * 86400) +
+        reals.Of(stamp.Nanosecond) / 1000000000.0
+    reals.Of(whole) + rest / 86400.0
+}
+
+// Tells whether a number of days can be a date at all.
+fn isDay(serial f64) bool {
+    serial >= 1.0 && serial < 2958466.0
+}

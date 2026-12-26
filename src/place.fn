@@ -1,0 +1,197 @@
+package xlsx
+
+import octets
+import std.format
+import std.text
+
+// Where a cell is. The first row and the first column have the number zero, so
+// `B3` is in row 2 and column 1.
+struct Place {
+    // Counts the rows above.
+    Row usize
+    // Counts the columns to the left.
+    Column usize
+}
+
+// A block of cells.
+struct Area {
+    // Holds the cell at the upper left.
+    First Place
+    // Holds the cell at the lower right.
+    Last Place
+
+    // Returns the name, such as `A1:C3`.
+    fn Name(self) String {
+        const first = NameOf(self.First.Row, self.First.Column)
+        first + ":" + NameOf(self.Last.Row, self.Last.Column)
+    }
+}
+
+// Holds how many rows a sheet can have.
+@total
+fn MostRows() usize {
+    1048576
+}
+
+// Holds how many columns a sheet can have.
+@total
+fn MostColumns() usize {
+    16384
+}
+
+@total
+fn isLetter(byte u64) bool {
+    byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122
+}
+
+@total
+fn isDigit(byte u64) bool {
+    byte >= 48 && byte <= 57
+}
+
+// Returns the letters of a column: `A` for zero, and `AA` for 26.
+fn ColumnName(column usize) String {
+    var out = ""
+    var rest = u64.From(column) + 1
+    while rest > 0 {
+        rest -= 1
+        out = letter(rest % 26) + out
+        rest /= 26
+    }
+    out
+}
+
+fn letter(index u64) String {
+    var out = octets.New()
+    out.Push(65 + index)
+    wordsOf(out)
+}
+
+fn wordsOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}
+
+// Returns the name of a cell, such as `B3` for row 2 and column 1.
+fn NameOf(row usize, column usize) String {
+    ColumnName(column) + format.Usize(row + 1)
+}
+
+// Reads the name of a cell. Signs such as in `$B$3` are allowed. Returns
+// nothing when no sheet has such a cell.
+fn PlaceOf(name String) Option<Place> {
+    const found = refAt(octets.FromText(name), 0)
+    if !found.hasColumn || !found.hasRow return .None
+    if found.end != usize.From(text.ByteLen(name)) return .None
+    .Some(Place { Row = found.row Column = found.column })
+}
+
+// Reads the name of a block, such as `A1:C3`, or of a single cell.
+fn AreaOf(name String) Option<Area> {
+    const data = octets.FromText(name)
+    const colon = data.Find(58, 0) else {
+        const one = PlaceOf(name) else {
+            return .None
+        }
+        const again = Place { Row = one.Row Column = one.Column }
+        return .Some(Area { First = one Last = again })
+    }
+    const first = PlaceOf(wordsOf(data.Part(0, colon))) else {
+        return .None
+    }
+    const last = PlaceOf(wordsOf(data.Part(colon + 1, data.Len()))) else {
+        return .None
+    }
+    .Some(ordered(first, last))
+}
+
+fn ordered(first Place, last Place) Area {
+    var out = Area {
+        First = Place { Row = first.Row Column = first.Column }
+        Last = Place { Row = last.Row Column = last.Column }
+    }
+    if last.Row < first.Row {
+        out.First.Row = last.Row
+        out.Last.Row = first.Row
+    }
+    if last.Column < first.Column {
+        out.First.Column = last.Column
+        out.Last.Column = first.Column
+    }
+    out
+}
+
+// A reference to a cell, a row or a column in a text.
+struct ref {
+    hasColumn bool
+    hasRow bool
+    column usize
+    row usize
+    // Tell whether there is a `$` before the column and before the row.
+    isColumnFixed bool
+    isRowFixed bool
+    end usize
+}
+
+fn dollar(data octets.Octets, at usize) bool {
+    at < data.Len() && data.At(at) == 36
+}
+
+// Reads a reference at a place. Both parts are missing when there is none.
+fn refAt(data octets.Octets, start usize) ref {
+    var out = ref {
+        hasColumn = false
+        hasRow = false
+        column = 0
+        row = 0
+        isColumnFixed = false
+        isRowFixed = false
+        end = start
+    }
+    var at = start
+    const first = dollar(data, at)
+    if first {
+        at += 1
+    }
+    const letters = at
+    var column usize = 0
+    while at < data.Len() && at < letters + 4 && isLetter(data.At(at)) {
+        column = column * 26 + usize.From(data.At(at) % 32)
+        at += 1
+    }
+    var isFixed = first
+    if at > letters {
+        if column > MostColumns() return out
+        out.hasColumn = true
+        out.isColumnFixed = first
+        out.column = column - 1
+        out.end = at
+        isFixed = dollar(data, at)
+        if isFixed {
+            at += 1
+        }
+    }
+    readRow(&out, data, at, isFixed)
+    out
+}
+
+fn readRow(
+    &out ref,
+    data octets.Octets,
+    start usize,
+    isFixed bool
+) void {
+    var at = start
+    var row usize = 0
+    while at < data.Len() && at < start + 8 && isDigit(data.At(at)) {
+        row = row * 10 + usize.From(data.At(at) - 48)
+        at += 1
+    }
+    if at == start || data.At(start) == 48 || row > MostRows() return
+    out.hasRow = true
+    out.isRowFixed = isFixed
+    out.row = row - 1
+    out.end = at
+}

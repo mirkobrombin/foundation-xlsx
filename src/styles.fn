@@ -1,0 +1,185 @@
+package xlsx
+
+import octets
+import std.format
+import std.text
+import vec
+import xmlstream
+
+// Writes an element with nothing but one attribute.
+fn single(
+    &to xmlstream.Writer,
+    name String,
+    field String,
+    value String
+) void {
+    to.Start(name)
+    to.Attribute(field, value)
+    to.End()
+}
+
+fn listBegun(&to xmlstream.Writer, name String, count usize) void {
+    to.Start(name)
+    to.Attribute("count", format.Usize(count))
+}
+
+methods Book {
+    // Writes the styles. Each one has its own font and its own fill, for which
+    // the number is the same or two more.
+    fn stylesPart(self) octets.Octets {
+        const count = self.styles.Len()
+        var to = begun("styleSheet")
+        to.Attribute("xmlns", mainSpace())
+        const numbers = self.writeFormats(&to)
+        listBegun(&to, "fonts", count)
+        self.styles.Each(fn(at usize, one Style) void capture(&to) {
+            writeFont(&to, one)
+        })
+        to.End()
+        listBegun(&to, "fills", count + 2)
+        writeFill(&to, "none", "")
+        writeFill(&to, "gray125", "")
+        self.styles.Each(fn(at usize, one Style) void capture(&to) {
+            writeFill(&to, "solid", one.Fill)
+        })
+        to.End()
+        listBegun(&to, "borders", 2)
+        writeBorder(&to, false)
+        writeBorder(&to, true)
+        to.End()
+        listBegun(&to, "cellStyleXfs", 1)
+        to.Start("xf")
+        to.End()
+        to.End()
+        listBegun(&to, "cellXfs", count)
+        self.styles.Each(fn(at usize, one Style) void capture(&to, numbers) {
+            writeLook(&to, one, at, numbers.At(at))
+        })
+        to.End()
+        listBegun(&to, "cellStyles", 1)
+        to.Start("cellStyle")
+        to.Attribute("name", "Normal")
+        to.Attribute("xfId", "0")
+        to.Attribute("builtinId", "0")
+        to.End()
+        to.End()
+        finished(&to)
+    }
+
+    // Writes the formats and returns the number of each style's one.
+    fn writeFormats(self, &to xmlstream.Writer) vec.Words {
+        var numbers = vec.NewWords()
+        var known = vec.NewMap<u64>()
+        var codes = vec.New<String>()
+        self.styles.Each(fn(at usize, one Style) void capture(
+                &numbers,
+                &known,
+                &codes
+            ) {
+                if one.Format == "" || one.Format == "General" {
+                    numbers.Push(0)
+                    return
+                }
+                const usual = usualNumber(one.Format)
+                if usual > 0 {
+                    numbers.Push(usual)
+                    return
+                }
+                // Those below have a fixed meaning.
+                const fresh = u64.From(codes.Len()) + 164
+                const number = known.At(one.Format, same) else {
+                    discard known.Set(text.Copy(one.Format), fresh)
+                    codes.Push(text.Copy(one.Format))
+                    numbers.Push(fresh)
+                    return
+                }
+                numbers.Push(number)
+            })
+        if codes.IsEmpty() return numbers
+        listBegun(&to, "numFmts", codes.Len())
+        codes.Each(fn(at usize, code String) void capture(&to) {
+            to.Start("numFmt")
+            to.Attribute("numFmtId", format.Usize(at + 164))
+            to.Attribute("formatCode", code)
+            to.End()
+        })
+        to.End()
+        numbers
+    }
+}
+
+fn writeFont(&to xmlstream.Writer, style Style) void {
+    to.Start("font")
+    if style.Bold {
+        to.Element("b", "")
+    }
+    if style.Italic {
+        to.Element("i", "")
+    }
+    single(&to, "sz", "val", "11")
+    if style.Color != "" {
+        single(&to, "color", "rgb", "FF" + style.Color)
+    }
+    single(&to, "name", "val", "Calibri")
+    single(&to, "family", "val", "2")
+    to.End()
+}
+
+fn writeFill(&to xmlstream.Writer, pattern String, color String) void {
+    to.Start("fill")
+    to.Start("patternFill")
+    if pattern == "solid" && color == "" {
+        to.Attribute("patternType", "none")
+    } else {
+        to.Attribute("patternType", pattern)
+    }
+    if color != "" {
+        single(&to, "fgColor", "rgb", "FF" + color)
+    }
+    to.End()
+    to.End()
+}
+
+fn writeBorder(&to xmlstream.Writer, isThin bool) void {
+    to.Start("border")
+    const sides = ["left", "right", "top", "bottom"]
+    for side in sides {
+        to.Start(side)
+        if isThin {
+            to.Attribute("style", "thin")
+        }
+        to.End()
+    }
+    to.Element("diagonal", "")
+    to.End()
+}
+
+fn writeLook(
+    &to xmlstream.Writer,
+    style Style,
+    index usize,
+    number u64
+) void {
+    to.Start("xf")
+    to.Attribute("numFmtId", format.U64(number))
+    to.Attribute("fontId", format.Usize(index))
+    to.Attribute("fillId", format.Usize(index + 2))
+    to.Attribute("borderId", format.Usize(numberOf(style.Border)))
+    to.Attribute("xfId", "0")
+    to.Attribute("applyNumberFormat", "1")
+    to.Attribute("applyFont", "1")
+    to.Attribute("applyFill", "1")
+    to.Attribute("applyBorder", "1")
+    if style.Align != "" || style.Wrap {
+        to.Attribute("applyAlignment", "1")
+        to.Start("alignment")
+        if style.Align != "" {
+            to.Attribute("horizontal", style.Align)
+        }
+        if style.Wrap {
+            to.Attribute("wrapText", "1")
+        }
+        to.End()
+    }
+    to.End()
+}

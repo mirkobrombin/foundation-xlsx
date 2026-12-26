@@ -1,0 +1,172 @@
+package xlsx
+
+import octets
+import std.text
+import vec
+import xmlstream
+
+// Where the links of a part lead to.
+struct links {
+    kinds vec.Vec<String>
+    ids vec.Vec<String>
+    targets vec.Vec<String>
+
+    // Returns the first target of a kind, such as `styles`.
+    fn of(self, kind String) Option<String> {
+        self.targetIn(self.kinds, kind)
+    }
+
+    fn at(self, id String) Option<String> {
+        self.targetIn(self.ids, id)
+    }
+
+    fn targetIn(self, list vec.Vec<String>, wanted String) Option<String> {
+        var index usize = 0
+        while index < list.Len() {
+            const one = list.At(index, copyText) else {
+                return .None
+            }
+            if one == wanted return self.targets.At(index, copyText)
+            index += 1
+        }
+        .None
+    }
+}
+
+// Goes to the next element that begins, and tells whether there was one before
+// the end of an element in this depth. In depth zero that is the end of all.
+fn child(
+    &from xmlstream.Reader,
+    depth usize,
+    part String
+) Result<bool, Error> {
+    while true {
+        const kind = from.Next() else reason {
+            return .Err(damaged(part, xmlstream.Reason(reason)))
+        }
+        match kind {
+            Start: {
+                return .Ok(true)
+            }
+            End: {
+                if from.Depth() < depth return .Ok(false)
+            }
+            Finished: {
+                return .Ok(false)
+            }
+            _: {}
+        }
+    }
+    .Ok(false)
+}
+
+fn skip(&from xmlstream.Reader, part String) Result<void, Error> {
+    from.Skip() else reason {
+        return .Err(damaged(part, xmlstream.Reason(reason)))
+    }
+    .Ok
+}
+
+fn slash(name String) Option<usize> {
+    const data = octets.FromText(name)
+    var at = data.Len()
+    while at > 0 {
+        at -= 1
+        if data.At(at) == 47 return .Some(at)
+    }
+    .None
+}
+
+// Returns the last part of a name behind its slashes.
+fn lastPart(name String) String {
+    const at = slash(name) else {
+        return text.Copy(name)
+    }
+    const data = octets.FromText(name)
+    wordsOf(data.Part(at + 1, data.Len()))
+}
+
+// Returns the folder that a part is in, with the slash.
+fn folderOf(name String) String {
+    const at = slash(name) else {
+        return ""
+    }
+    wordsOf(octets.FromText(name).Part(0, at + 1))
+}
+
+// Returns the name of the part that has the links of another one.
+fn linksOf(part String) String {
+    folderOf(part) + "_rels/" + lastPart(part) + ".rels"
+}
+
+// Some programs write names with other slashes, or with one at the start.
+fn plainName(name String) String {
+    var data = octets.FromText(name)
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) == 92 {
+            data.Set(at, 47)
+        }
+        at += 1
+    }
+    if data.Len() > 0 && data.At(0) == 47 {
+        return wordsOf(data.Part(1, data.Len()))
+    }
+    wordsOf(data)
+}
+
+// Returns the name of the part that a link leads to. It starts at the folder of
+// the part with the link.
+fn targetOf(part String, target String) String {
+    const name = octets.FromText(target)
+    if name.Len() > 0 && (name.At(0) == 47 || name.At(0) == 92) {
+        return plainName(target)
+    }
+    var folder = folderOf(part)
+    var rest = plainName(target)
+    while text.StartsWith(rest, "../") || text.StartsWith(rest, "./") {
+        const data = octets.FromText(rest)
+        const at = slashAfter(data)
+        if at == 3 && folder != "" {
+            const above = octets.FromText(folder)
+            folder = folderOf(wordsOf(above.Part(0, above.Len() - 1)))
+        }
+        rest = wordsOf(data.Part(at, data.Len()))
+    }
+    folder + rest
+}
+
+fn slashAfter(data octets.Octets) usize {
+    const at = data.Find(47, 0) else {
+        return data.Len()
+    }
+    at + 1
+}
+
+methods File {
+    // Reads where the links of a part lead to.
+    fn links(self, part String) Result<links, Error> {
+        var out = links {
+            kinds = vec.New<String>()
+            ids = vec.New<String>()
+            targets = vec.New<String>()
+        }
+        const name = linksOf(part)
+        if !self.hasPart(name) return .Ok(out)
+        const data = self.part(name) else reason {
+            return .Err(reason)
+        }
+        var from = xmlstream.NewReader(data)
+        while true {
+            const isMore = child(&from, 0, name) else reason {
+                return .Err(reason)
+            }
+            if !isMore break
+            if !from.Is("Relationship") continue
+            out.kinds.Push(lastPart(from.AttributeOr("Type", "")))
+            out.ids.Push(from.AttributeOr("Id", ""))
+            out.targets.Push(targetOf(part, from.AttributeOr("Target", "")))
+        }
+        .Ok(out)
+    }
+}

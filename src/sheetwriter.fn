@@ -1,0 +1,219 @@
+package xlsx
+
+import octets
+import reals
+import std.format
+import vec
+import xmlstream
+
+methods Book {
+    // Returns the part for a sheet.
+    fn written(&self, sheet Sheet) octets.Octets {
+        var to = xmlstream.NewWriter()
+        to.Declare()
+        to.Start("worksheet")
+        to.Attribute("xmlns", mainSpace())
+        writeView(&to, sheet)
+        writeWidths(&to, sheet)
+        to.Start("sheetData")
+        var at usize = 0
+        while at < sheet.lines.Len() {
+            sheet.lines.Visit(at, fn(one line) void capture(&self, &to, sheet) {
+                self.writeLine(&to, sheet, one)
+            })
+            at += 1
+        }
+        to.End()
+        if sheet.filter != "" {
+            to.Start("autoFilter")
+            to.Attribute("ref", sheet.filter)
+            to.End()
+        }
+        writeMerged(&to, sheet)
+        const out = to.Finish() else reason {
+            self.fail("the sheet " + sheet.Name + " is wrong: " + reason)
+            return octets.New()
+        }
+        out
+    }
+
+    fn writeLine(
+        &self,
+        &to xmlstream.Writer,
+        sheet Sheet,
+        line line
+    ) void {
+        to.Start("row")
+        to.Attribute("r", format.Usize(line.row + 1))
+        var at usize = 0
+        while at < line.cells.Len() {
+            self.writeCell(&to, sheet, line, at)
+            at += 1
+        }
+        to.End()
+    }
+
+    fn writeCell(
+        &self,
+        &to xmlstream.Writer,
+        sheet Sheet,
+        line line,
+        at usize
+    ) void {
+        const kind = line.cells.At(at, 1)
+        const place = usize.From(line.cells.At(at, 2))
+        const formula = usize.From(line.cells.At(at, 4))
+        to.Start("c")
+        const column = usize.From(line.cells.At(at, 0))
+        to.Attribute("r", NameOf(line.row, column))
+        const style = self.styleFor(sheet, kind, place, line.cells.At(at, 3))
+        if style > 0 {
+            to.Attribute("s", format.U64(style))
+        }
+        const mark = markOf(kind, formula > 0)
+        if mark != "" {
+            to.Attribute("t", mark)
+        }
+        if formula > 0 {
+            to.Element("f", sheet.wordAt(formula - 1))
+        }
+        if kind == 1 && formula == 0 {
+            const number = self.textPlace(sheet.wordAt(place))
+            to.Element("v", format.U64(number))
+        }
+        if kind == 1 && formula > 0 || kind == 6 {
+            to.Element("v", escapedText(sheet.wordAt(place)))
+        }
+        if kind == 2 || kind == 4 || kind == 5 {
+            to.Element("v", reals.Shortest(sheet.numbers.At(place)))
+        }
+        if kind == 3 {
+            to.Element("v", format.Usize(place))
+        }
+        to.End()
+    }
+
+    // Returns the style of a cell in the workbook.
+    fn styleFor(
+        &self,
+        sheet Sheet,
+        kind u64,
+        place usize,
+        style u64
+    ) u64 {
+        var usual = ""
+        if kind == 4 || kind == 5 {
+            usual = formatFor(kind, sheet.numbers.At(place))
+        }
+        if style == 0 && usual == "" return 0
+        var out = PlainStyle()
+        if style > 0 {
+            sheet.styles.Visit(
+                usize.From(style - 1),
+                fn(one Style) void capture(&out) {
+                    out = one.Copy()
+                }
+            )
+        }
+        if out.Format == "" {
+            out.Format = usual
+        }
+        self.stylePlace(out)
+    }
+}
+
+// Returns the letters that tell the kind of a value.
+fn markOf(kind u64, hasFormula bool) String {
+    if kind == 1 && hasFormula return "str"
+    if kind == 1 return "s"
+    if kind == 3 return "b"
+    if kind == 6 return "e"
+    ""
+}
+
+fn writeView(&to xmlstream.Writer, sheet Sheet) void {
+    const rows = sheet.FrozenRows
+    const columns = sheet.FrozenColumns
+    if rows == 0 && columns == 0 return
+    to.Start("sheetViews")
+    to.Start("sheetView")
+    to.Attribute("workbookViewId", "0")
+    to.Start("pane")
+    var pane = "bottomRight"
+    if columns > 0 {
+        to.Attribute("xSplit", format.Usize(columns))
+    } else {
+        pane = "bottomLeft"
+    }
+    if rows > 0 {
+        to.Attribute("ySplit", format.Usize(rows))
+    } else {
+        pane = "topRight"
+    }
+    to.Attribute("topLeftCell", NameOf(rows, columns))
+    to.Attribute("activePane", pane)
+    to.Attribute("state", "frozen")
+    to.End()
+    to.End()
+    to.End()
+}
+
+// Each column may be there only once, and they need an order. The last width
+// that was set counts.
+fn writeWidths(&to xmlstream.Writer, sheet Sheet) void {
+    if sheet.widths.IsEmpty() return
+    var edges = vec.NewWords()
+    sheet.widths.Each(fn(at usize, one width) void capture(&edges) {
+        edges.Push(u64.From(one.first))
+        edges.Push(u64.From(one.last) + 1)
+    })
+    const places = sorted(edges)
+    to.Start("cols")
+    var at usize = 0
+    while at + 1 < places.Len() {
+        const first = places.At(at)
+        const end = places.At(at + 1)
+        at += 1
+        if first == end continue
+        const size = sheet.Width(usize.From(first)) else {
+            continue
+        }
+        to.Start("col")
+        to.Attribute("min", format.U64(first + 1))
+        to.Attribute("max", format.U64(end))
+        to.Attribute("width", reals.Shortest(size))
+        to.Attribute("customWidth", "1")
+        to.End()
+    }
+    to.End()
+}
+
+fn sorted(values vec.Words) vec.Words {
+    var list = vec.New<u64>()
+    var at usize = 0
+    while at < values.Len() {
+        list.Push(values.At(at))
+        at += 1
+    }
+    list.Sort(fn(left u64, right u64) i32 {
+        if left < right return -1
+        if left > right return 1
+        0
+    })
+    var out = vec.NewWords()
+    list.Each(fn(index usize, one u64) void capture(&out) {
+        out.Push(one)
+    })
+    out
+}
+
+fn writeMerged(&to xmlstream.Writer, sheet Sheet) void {
+    if sheet.merged.IsEmpty() return
+    to.Start("mergeCells")
+    sheet.merged.Each(fn(at usize, one Area) void capture(&to) {
+        to.Start("mergeCell")
+        to.Attribute("ref", one.Name())
+        to.End()
+    })
+    to.End()
+}

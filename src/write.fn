@@ -1,0 +1,226 @@
+package xlsx
+
+import octets
+import reals
+import std.text
+import vec
+import xmlstream
+import zipwriter
+
+// A new workbook. Sheets are added to it one after the other.
+struct Book {
+    names vec.Vec<String>
+    hidden vec.Words
+    sheets vec.Vec<octets.Octets>
+    texts vec.Vec<String>
+    textPlaces vec.Map<u64>
+    textUses u64
+    styles vec.Vec<Style>
+    stylePlaces vec.Map<u64>
+    problem String
+
+    // Adds a sheet behind the others. What is wrong with it, `Finish` tells.
+    fn Add(&self, sheet Sheet) void {
+        self.check(sheet)
+        self.names.Push(text.Copy(sheet.Name))
+        self.hidden.Push(u64.From(numberOf(sheet.IsHidden)))
+        const data = self.written(sheet)
+        self.sheets.Push($data)
+    }
+
+    // Returns the workbook as the bytes of a file. It needs one sheet at least
+    // that people can see.
+    fn Finish(&self) Result<octets.Octets, Error> {
+        var visible = 0
+        var index usize = 0
+        while index < self.hidden.Len() {
+            if self.hidden.At(index) == 0 {
+                visible += 1
+            }
+            index += 1
+        }
+        if visible == 0 {
+            self.fail("a workbook needs a sheet that is not hidden")
+        }
+        if self.problem != "" {
+            return .Err(.Unwritable(reason = text.Copy(self.problem)))
+        }
+        var to = zipwriter.New()
+        self.pack(&to) else reason {
+            return .Err(.Unwritable(reason = zipwriter.Reason(reason)))
+        }
+        .Ok(to.Finish())
+    }
+
+    fn fail(&self, message String) void {
+        if self.problem == "" {
+            self.problem = text.Copy(message)
+        }
+    }
+
+    fn check(&self, sheet Sheet) void {
+        if sheet.problem != "" {
+            self.fail("the sheet " + sheet.Name + " is wrong: " + sheet.problem)
+        }
+        if !isSheetName(sheet.Name) {
+            self.fail("the name " + sheet.Name + " cannot be used for a sheet")
+        }
+        const wanted = lowered(sheet.Name)
+        var isTaken = false
+        self.names.Each(fn(at usize, one String) void capture(
+                wanted,
+                &isTaken
+            ) {
+                isTaken = isTaken || lowered(one) == wanted
+            })
+        if isTaken {
+            self.fail("there are two sheets named " + sheet.Name)
+        }
+    }
+
+    // Returns the place of a text among those that all sheets share.
+    fn textPlace(&self, words String) u64 {
+        self.textUses += 1
+        match self.textPlaces.At(words, same) {
+            Some(place): {
+                return place
+            }
+            None: {}
+        }
+        if text.ByteLen(words) > 32767 && letters(words) > 32767 {
+            self.fail("a cell has more than 32767 letters")
+        }
+        const place = u64.From(self.texts.Len())
+        self.texts.Push(text.Copy(words))
+        discard self.textPlaces.Set(text.Copy(words), place)
+        place
+    }
+
+    // Returns the place of a style among those of the workbook.
+    fn stylePlace(&self, style Style) u64 {
+        const key = style.key()
+        match self.stylePlaces.At(key, same) {
+            Some(place): {
+                return place
+            }
+            None: {}
+        }
+        const place = u64.From(self.styles.Len())
+        self.styles.Push(style.Copy())
+        discard self.stylePlaces.Set($key, place)
+        place
+    }
+}
+
+// Begins a workbook without sheets.
+fn NewBook() Book {
+    var made = Book {
+        names = vec.New<String>()
+        hidden = vec.NewWords()
+        sheets = vec.New<octets.Octets>()
+        texts = vec.New<String>()
+        textPlaces = vec.NewMap<u64>()
+        textUses = 0
+        styles = vec.New<Style>()
+        stylePlaces = vec.NewMap<u64>()
+        problem = ""
+    }
+    // The first one is for cells that tell nothing.
+    discard made.stylePlace(PlainStyle())
+    made
+}
+
+fn same(value u64) u64 {
+    value
+}
+
+// Counts letters as spreadsheets do, in units of UTF-16.
+fn letters(words String) usize {
+    const data = octets.FromText(words)
+    var count usize = 0
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte < 128 || byte >= 192 {
+            count += 1
+        }
+        if byte >= 240 {
+            count += 1
+        }
+        at += 1
+    }
+    count
+}
+
+// Tells whether a sheet may have a name.
+fn isSheetName(name String) bool {
+    const data = octets.FromText(name)
+    if data.IsEmpty() || letters(name) > 31 return false
+    if data.At(0) == 39 || data.At(data.Len() - 1) == 39 return false
+    const refused = ["[", "]", ":", "*", "?", "/", "\\"]
+    for sign in refused {
+        if text.Contains(name, sign) return false
+    }
+    xmlstream.IsWritable(name)
+}
+
+// Returns the usual format for a kind of value.
+fn formatFor(kind u64, value f64) String {
+    if kind == 5 return "[h]:mm:ss"
+    if kind != 4 return ""
+    if value == reals.Floor(value) return "yyyy-mm-dd"
+    "yyyy-mm-dd hh:mm:ss"
+}
+
+fn mainSpace() String {
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+}
+
+fn linkSpace() String {
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+}
+
+// Returns a text in which what XML cannot hold is written as `_x0001_`.
+fn escapedText(value String) String {
+    if xmlstream.IsWritable(value) && !text.Contains(value, "_x") {
+        return text.Copy(value)
+    }
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        const isLow = byte < 32 && byte != 9 && byte != 10
+        if isLow || byte == 95 && escapeAt(data, at).IsSome() {
+            addEscape(&out, byte)
+            at += 1
+            continue
+        }
+        // These are U+FFFE and U+FFFF, which stand for nothing.
+        if byte == 239 && data.Big(at, 3) >= 15712190 {
+            addEscape(&out, data.Big(at, 3) - 15646656)
+            at += 3
+            continue
+        }
+        out.Push(byte)
+        at += 1
+    }
+    wordsOf(out)
+}
+
+fn addEscape(&out octets.Octets, code u64) void {
+    var number = octets.New()
+    number.PushBig(code, 2)
+    var digits = octets.FromText(number.Hex())
+    var at usize = 0
+    while at < digits.Len() {
+        const byte = digits.At(at)
+        if byte > 96 {
+            digits.Set(at, byte - 32)
+        }
+        at += 1
+    }
+    out.AddText("_x")
+    out.Add(digits)
+    out.AddText("_")
+}

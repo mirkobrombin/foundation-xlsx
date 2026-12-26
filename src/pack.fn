@@ -1,0 +1,209 @@
+package xlsx
+
+import octets
+import std.format
+import vec
+import xmlstream
+import zipwriter
+
+// Ends a part. All that people put into it was looked at before.
+fn finished(&to xmlstream.Writer) octets.Octets {
+    const out = to.Finish() else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn sheetPart(index usize) String {
+    "worksheets/sheet" + format.Usize(index + 1) + ".xml"
+}
+
+fn kindOf(name String) String {
+    "application/vnd.openxmlformats-officedocument.spreadsheetml." + name +
+        "+xml"
+}
+
+fn begun(name String) xmlstream.Writer {
+    var to = xmlstream.NewWriter()
+    to.Declare()
+    to.Start(name)
+    to
+}
+
+fn link(
+    &to xmlstream.Writer,
+    id usize,
+    kind String,
+    target String
+) void {
+    to.Start("Relationship")
+    to.Attribute("Id", "rId" + format.Usize(id))
+    to.Attribute("Type", linkSpace() + "/" + kind)
+    to.Attribute("Target", target)
+    to.End()
+}
+
+fn linksBegun() xmlstream.Writer {
+    var to = begun("Relationships")
+    to.Attribute(
+        "xmlns",
+        "http://schemas.openxmlformats.org/package/2006/relationships"
+    )
+    to
+}
+
+methods Book {
+    // Puts all parts into an archive.
+    fn pack(self, &to zipwriter.Archive) Result<void, zipwriter.Error> {
+        var names = vec.New<String>()
+        var parts = vec.New<octets.Octets>()
+        names.Push("[Content_Types].xml")
+        parts.Push(self.kinds())
+        names.Push("_rels/.rels")
+        var top = linksBegun()
+        link(&top, 1, "officeDocument", "xl/workbook.xml")
+        parts.Push(finished(&top))
+        names.Push("xl/workbook.xml")
+        parts.Push(self.bookPart())
+        names.Push("xl/_rels/workbook.xml.rels")
+        parts.Push(self.bookLinks())
+        names.Push("xl/styles.xml")
+        parts.Push(self.stylesPart())
+        names.Push("xl/sharedStrings.xml")
+        parts.Push(self.textsPart())
+        const usual = zipwriter.Usual()
+        var index usize = 0
+        while index < names.Len() {
+            put(&to, "", names, parts, index, usual) else reason {
+                return .Err(reason)
+            }
+            index += 1
+        }
+        var sheets = vec.New<String>()
+        index = 0
+        while index < self.sheets.Len() {
+            sheets.Push(sheetPart(index))
+            put(&to, "xl/", sheets, self.sheets, index, usual) else reason {
+                return .Err(reason)
+            }
+            index += 1
+        }
+        .Ok
+    }
+
+    // Tells what each part is.
+    fn kinds(self) octets.Octets {
+        var to = begun("Types")
+        to.Attribute(
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/content-types"
+        )
+        to.Start("Default")
+        to.Attribute("Extension", "rels")
+        to.Attribute(
+            "ContentType",
+            "application/vnd.openxmlformats-package.relationships+xml"
+        )
+        to.End()
+        to.Start("Default")
+        to.Attribute("Extension", "xml")
+        to.Attribute("ContentType", "application/xml")
+        to.End()
+        override(&to, "workbook.xml", "sheet.main")
+        override(&to, "styles.xml", "styles")
+        override(&to, "sharedStrings.xml", "sharedStrings")
+        var index usize = 0
+        while index < self.sheets.Len() {
+            override(&to, sheetPart(index), "worksheet")
+            index += 1
+        }
+        finished(&to)
+    }
+
+    fn bookPart(self) octets.Octets {
+        var to = begun("workbook")
+        to.Attribute("xmlns", mainSpace())
+        to.Attribute("xmlns:r", linkSpace())
+        // The first sheet that is not hidden is the one people see.
+        var first usize = 0
+        while self.hidden.At(first) == 1 {
+            first += 1
+        }
+        to.Start("bookViews")
+        single(&to, "workbookView", "activeTab", format.Usize(first))
+        to.End()
+        to.Start("sheets")
+        self.names.Each(fn(at usize, name String) void capture(&to, self) {
+            const number = format.Usize(at + 1)
+            to.Start("sheet")
+            to.Attribute("name", escapedText(name))
+            to.Attribute("sheetId", number)
+            if self.hidden.At(at) == 1 {
+                to.Attribute("state", "hidden")
+            }
+            to.Attribute("r:id", "rId" + number)
+            to.End()
+        })
+        to.End()
+        // Nothing was calculated here, so programs have to do it.
+        to.Start("calcPr")
+        to.Attribute("fullCalcOnLoad", "1")
+        to.End()
+        finished(&to)
+    }
+
+    fn bookLinks(self) octets.Octets {
+        var to = linksBegun()
+        const count = self.sheets.Len()
+        var index usize = 0
+        while index < count {
+            link(&to, index + 1, "worksheet", sheetPart(index))
+            index += 1
+        }
+        link(&to, count + 1, "styles", "styles.xml")
+        link(&to, count + 2, "sharedStrings", "sharedStrings.xml")
+        finished(&to)
+    }
+
+    fn textsPart(self) octets.Octets {
+        var to = begun("sst")
+        to.Attribute("xmlns", mainSpace())
+        to.Attribute("count", format.U64(self.textUses))
+        to.Attribute("uniqueCount", format.Usize(self.texts.Len()))
+        self.texts.Each(fn(at usize, words String) void capture(&to) {
+            to.Start("si")
+            to.Start("t")
+            to.Attribute("xml:space", "preserve")
+            to.Text(escapedText(words))
+            to.End()
+            to.End()
+        })
+        finished(&to)
+    }
+}
+
+fn put(
+    &to zipwriter.Archive,
+    folder String,
+    names vec.Vec<String>,
+    parts vec.Vec<octets.Octets>,
+    index usize,
+    options zipwriter.Options
+) Result<void, zipwriter.Error> {
+    const name = names.At(index, copyText) else {
+        return .Ok
+    }
+    const data = parts.At(index, fn(one octets.Octets) octets.Octets {
+        one.Copy()
+    }) else {
+        return .Ok
+    }
+    to.Add(folder + name, data, options)
+}
+
+fn override(&to xmlstream.Writer, part String, kind String) void {
+    to.Start("Override")
+    to.Attribute("PartName", "/xl/" + part)
+    to.Attribute("ContentType", kindOf(kind))
+    to.End()
+}

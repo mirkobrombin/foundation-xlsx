@@ -1,0 +1,371 @@
+package xlsx
+
+import datetime
+import octets
+import std.text
+import zipwriter
+
+fn opened(data octets.Octets) File {
+    const file = Open(data) else reason {
+        panic(Reason(reason))
+    }
+    file
+}
+
+fn reasonIn(outcome Result<Sheet, Error>) String {
+    match outcome {
+        Ok(sheet): "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn refused(data octets.Octets) String {
+    match Open(data) {
+        Ok(file): "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn finishedBook(&book Book) octets.Octets {
+    const data = book.Finish() else reason {
+        panic(Reason(reason))
+    }
+    data
+}
+
+fn problem(&book Book) String {
+    match book.Finish() {
+        Ok(data): "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+// Writes a sheet and reads it again.
+fn again(sheet Sheet) Sheet {
+    var book = NewBook()
+    book.Add(sheet)
+    const file = opened(finishedBook(&book))
+    const out = file.SheetAt(0) else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+// Returns all cells in words, with their formulas.
+fn told(sheet Sheet) String {
+    var out = ""
+    sheet.Each(fn(
+            row usize,
+            column usize,
+            value Value
+        ) void capture(&out, sheet) {
+            out += NameOf(row, column) + "=" + InWords(value)
+            const formula = sheet.Formula(row, column) else {
+                out += "\n"
+                return
+            }
+            out += " " + formula + "\n"
+        })
+    out
+}
+
+test "cells have names" {
+    expect(ColumnName(0) == "A" && ColumnName(25) == "Z")
+    expect(ColumnName(26) == "AA" && ColumnName(701) == "ZZ")
+    expect(ColumnName(702) == "AAA" && ColumnName(16383) == "XFD")
+    expect(NameOf(1048575, 16383) == "XFD1048576")
+    const names = ["A1", "$B$3", "xfd1048576"]
+    const wanted = ["A1", "B3", "XFD1048576"]
+    var at usize = 0
+    for name in names {
+        const place = PlaceOf(name) else {
+            panic(name)
+        }
+        expect(NameOf(place.Row, place.Column) == wanted[at])
+        at += 1
+    }
+    const bad = [
+        "", "A", "1", "A0", "A01", "XFE1", "A1048577", "A1 ", "AAAA1", "1A",
+        "$1", "$", "A$", "A1:B2"
+    ]
+    for name in bad {
+        if PlaceOf(name).IsSome() {
+            panic(name)
+        }
+    }
+    const area = AreaOf("C1:A4") else {
+        panic("no area")
+    }
+    expect(area.Name() == "A1:C4" && AreaOf("A1:").IsNone())
+}
+
+test "values come back" {
+    var sheet = NewSheet("One & two")
+    sheet.Set("A1", .Text(words = "  é <x>\n_x0041_ "))
+    sheet.Set("B1", .Number(value = 0.1))
+    sheet.Set("C1", .Bool(value = true))
+    sheet.Set("D1", .Bool(value = false))
+    sheet.Set("E1", .Moment(stamp = datetime.FromUnix(1735205430)))
+    sheet.Set("F1", .Moment(stamp = datetime.FromUnix(1735171200)))
+    sheet.Set("G1", .Length(seconds = 90061.5))
+    sheet.Set("H1", .Fault(code = "#DIV/0!"))
+    sheet.Set("XFD9", .Number(value = -12345678901234.0))
+    sheet.Set("I1", .Empty)
+    const read = again(sheet)
+    const wanted = "A1=  é <x>\n_x0041_ \nB1=0.1\nC1=true\nD1=false\n" +
+        "E1=2024-12-26T09:30:30\nF1=2024-12-26T00:00:00\nG1=90061.5\n" +
+        "H1=#DIV/0!\nXFD9=-12345678901234\n"
+    expect(told(read) == wanted)
+    expect(read.Name == "One & two" && read.Rows() == 9)
+    expect(read.Columns() == 16384 && read.Words(0, 1) == "0.1")
+    expect(read.Style(0, 4).Format == "yyyy-mm-dd hh:mm:ss")
+    expect(read.Style(0, 5).Format == "yyyy-mm-dd")
+    expect(InWords(read.Value("A2")) == "" && InWords(read.Value("?")) == "")
+}
+
+test "cells can be filled in any order" {
+    var sheet = NewSheet("x")
+    const names = ["C3", "A3", "B3", "B1", "D2", "A1", "C1", "A3"]
+    for name in names {
+        sheet.Set(name, .Text(words = text.Copy(name)))
+    }
+    expect(told(sheet) == "A1=A1\nB1=B1\nC1=C1\nD2=D2\nA3=A3\nB3=B3\nC3=C3\n")
+    sheet.Set("B3", .Empty)
+    expect(sheet.Words(2, 1) == "" && sheet.Rows() == 3)
+}
+
+test "formulas and looks come back" {
+    var sheet = NewSheet("x")
+    sheet.Set("A1", .Number(value = 2.0))
+    sheet.PutFormula(0, 1, "=A1*2")
+    sheet.Set("B1", .Number(value = 4.0))
+    sheet.PutFormula(0, 2, "IF(A1>1,\"<&\",A1)")
+    sheet.Set("C1", .Text(words = "<&"))
+    var style = PlainStyle()
+    style.Format = "0.00%"
+    style.Bold = true
+    style.Fill = "FFEE00"
+    sheet.SetStyle("A1:A2", style)
+    sheet.Merge("D1:E2")
+    sheet.SetWidth(1, 20.5)
+    sheet.Filter("A1:C1")
+    sheet.FrozenRows = 1
+    const read = again(sheet)
+    expect(told(read) == "A1=2\nB1=4 A1*2\nC1=<& IF(A1>1,\"<&\",A1)\n")
+    expect(read.Style(0, 0).Format == "0.00%")
+    expect(read.Style(0, 1).Format == "")
+    expect(read.Merged().Len() == 1 && read.FrozenRows == 1)
+    const size = read.Width(1) else {
+        panic("no width")
+    }
+    expect(size == 20.5 && read.Width(0).IsNone())
+}
+
+test "formulas move along" {
+    const by = shift { rows = 1 columns = 2 }
+    const formulas = [
+        "A1+$A1+A$1+$A$1", "SUM(A:A,$B:C,1:2,3:$4)", "LOG10(A1)&\"A1\"",
+        "'A1'!B2+Q1!C3+Data!A1", "Table1[A1]+[1]Sheet1!A1", "A1:B2 AB12C",
+        "XFD1048576", "R1C1+TRUE+1E5+A1.5", "\"a\"\"A1\"&A1", "\"A1"
+    ]
+    const wanted = [
+        "C2+$A2+C$1+$A$1", "SUM(C:C,$B:E,2:3,4:$4)", "LOG10(C2)&\"A1\"",
+        "'A1'!D3+Q1!E4+Data!C2", "Table1[A1]+[1]Sheet1!C2", "C2:D3 AB12C",
+        "B1", "R1C1+TRUE+1E5+A1.5", "\"a\"\"A1\"&C2", "\"A1"
+    ]
+    var at usize = 0
+    for formula in formulas {
+        const out = moved(formula, by)
+        if out != wanted[at] {
+            panic(out)
+        }
+        at += 1
+    }
+}
+
+test "formats tell what is a date" {
+    const dates = [
+        "yyyy-mm-dd", "mm-dd-yy", "[$-409]d\\-mmm;@", "\"day\" d", "h:mm AM/PM",
+        "[Red]ss.0", "YYYY"
+    ]
+    for code in dates {
+        expect(numberFor(meaningOf(code)) == 4)
+    }
+    const numbers = [
+        "General", "0.00", "\"yes\" 0", "[Red]0", "0.0E+00", "0;d", "\\d0",
+        "_d0", "@", ""
+    ]
+    for code in numbers {
+        expect(numberFor(meaningOf(code)) == 2)
+    }
+    expect(numberFor(meaningOf("[h]:mm")) == 5)
+    expect(numberFor(meaningOf("[Hh]")) == 5)
+    expect(numberFor(meaningOf("[mm]")) == 5)
+}
+
+test "days are counted as others do" {
+    const days = [1.0, 59.0, 61.0, 25569.0, 45306.5, 2958465.0]
+    const wanted = [
+        "1900-01-01T00:00:00Z", "1900-02-28T00:00:00Z", "1900-03-01T00:00:00Z",
+        "1970-01-01T00:00:00Z", "2024-01-15T12:00:00Z", "9999-12-31T00:00:00Z"
+    ]
+    var at usize = 0
+    for day in days {
+        const stamp = stampOf(day)
+        expect(stamp.Text() == wanted[at] && serialOf(stamp) == day)
+        at += 1
+    }
+}
+
+// Makes a workbook as some other program could write it.
+fn strange(sheet String, book String) octets.Octets {
+    const link = "<Relationship Id='a' Type='x/"
+    const names = [
+        "_rels/.rels", "xl\\Book.xml", "xl/_rels/book.xml.rels",
+        "xl/S.xml", "xl/texts.xml", "xl/styles.xml"
+    ]
+    const parts = [
+        "<r>" + link + "officeDocument' Target='/xl/book.xml'/></r>",
+        "<x:workbook xmlns:x='m' xmlns:q='n'>" + book + "<x:sheets>" +
+        "<x:sheet name='S' q:id='a'/></x:sheets></x:workbook>",
+        "<r>" + link + "worksheet' Target='./s.xml'/><Relationship Id='b' " +
+        "Type='x/sharedStrings' Target='../xl/texts.xml'/><Relationship " +
+        "Id='c' Type='x/styles' Target='styles.xml'/></r>",
+        "<worksheet><sheetData>" + sheet + "</sheetData></worksheet>",
+        "<sst><si><t>a</t></si><si><r><t>b</t></r><rPh><t>no</t></rPh><r>" +
+        "<t xml:space='preserve'> c_x000A_</t></r></si></sst>",
+        "<styleSheet><numFmts><numFmt numFmtId='170' formatCode='d.m.'/>" +
+        "</numFmts><cellStyleXfs><xf numFmtId='9'/></cellStyleXfs>" +
+        "<cellXfs><xf/><xf numFmtId='170'/><xf numFmtId='46'/></cellXfs>" +
+        "</styleSheet>"
+    ]
+    var to = zipwriter.New()
+    var at usize = 0
+    for name in names {
+        const data = octets.FromText(parts[at])
+        // The writer refuses what other programs did not.
+        const plain = plainName(name)
+        to.Add(plain, data, zipwriter.Usual()) else reason {
+            panic(zipwriter.Reason(reason))
+        }
+        at += 1
+    }
+    to.Finish()
+}
+
+test "sheets of other programs are read" {
+    const cells = "<row><c t='s'><v>1</v></c><c t='s'><v> 0 </v></c></row>" +
+        "<row r='4'><c s='1'><v>45306</v></c><c s='2'><v>1.5</v></c>" +
+        "<c r='F4' t='b'><v>1</v></c><c t='inlineStr'><is><t>in</t></is></c>" +
+        "<c t='str'><f>A1</f><v>x</v></c><c t='d'><v>2021-01-02</v></c>" +
+        "<c t='d'><v>10:10:10</v></c><c t='e'><v>#REF!</v></c><c/></row>" +
+        "<row><c><f t='shared' ref='A5:A6' si='0'>B1+$B$1</f><v>1</v></c>" +
+        "</row><row><c><f t='shared' si='0'/><v>2</v></c><c><v>?</v></c></row>"
+    const file = opened(strange(cells, ""))
+    const sheet = file.Sheet("s") else reason {
+        panic(Reason(reason))
+    }
+    const wanted = "A1=b c\n\nB1=a\nA4=2024-01-15T00:00:00\nB4=129600\n" +
+        "F4=true\nG4=in\nH4=x A1\nI4=2021-01-02T00:00:00\nJ4=36610\n" +
+        "K4=#REF!\nA5=1 B1+$B$1\nA6=2 B2+$B$1\nB6=?\n"
+    expect(told(sheet) == wanted)
+    const old = opened(strange(
+            "<row><c s='1'><v>0</v></c></row>",
+            "<x:workbookPr date1904='1'/><x:extLst><x:workbookPr/></x:extLst>"
+        ))
+    const other = old.SheetAt(0) else reason {
+        panic(Reason(reason))
+    }
+    expect(told(other) == "A1=1904-01-01T00:00:00\n")
+}
+
+test "damaged workbooks are refused" {
+    expect(refused(octets.New()) == "this is not a workbook")
+    const locked = octets.FromHex("d0cf11e0a1b11ae100") else {
+        panic("no digits")
+    }
+    expect(text.StartsWith(refused(locked), "the workbook has a password"))
+    var none = zipwriter.New()
+    expect(refused(none.Finish()) == "this is not a workbook")
+    const texts = [
+        "<row><c t='s'><v>9</v></c></row>", "<row><c r='A0'/></row>",
+        "<row><c></row>", "<row r='9999999'><c><v>1</v></c></row>"
+    ]
+    for cells in texts {
+        const file = opened(strange(cells, ""))
+        const reason = reasonIn(file.SheetAt(0))
+        expect(text.StartsWith(reason, "the workbook is damaged, xl/s.xml: "))
+    }
+    var file = opened(strange("", ""))
+    expect(reasonIn(file.Sheet("T")) == "there is no sheet named T")
+    expect(reasonIn(file.Sheet("s")) == "ok")
+    file.Limit = 10
+    expect(reasonIn(file.Sheet("s")) == "xl/s.xml is too large")
+}
+
+fn wrong(change fn(&Sheet) void) String {
+    var sheet = NewSheet("x")
+    change(&sheet)
+    var book = NewBook()
+    book.Add(sheet)
+    problem(&book)
+}
+
+test "sheets that cannot be written are refused" {
+    const zero = 0.0
+    const head = "the sheet x is wrong: "
+    expect(wrong(fn(&sheet Sheet) void {
+        sheet.Put(1048576, 0, .Bool(value = true))
+    }) == head + "a cell is outside of the sheet")
+    expect(wrong(fn(&sheet Sheet) void {
+        sheet.Set("0", .Bool(value = true))
+    }) == head + "there is no cell 0")
+    expect(wrong(fn(&sheet Sheet) void capture(zero) {
+        sheet.Set("A1", .Number(value = 1.0 / zero))
+    }) == head + "a number is not finite")
+    expect(wrong(fn(&sheet Sheet) void {
+        var style = PlainStyle()
+        style.Color = "red"
+        sheet.PutStyle(0, 0, style)
+    }) == head + "a color does not have six hexadecimal digits")
+    var book = NewBook()
+    expect(problem(&book) == "a workbook needs a sheet that is not hidden")
+    var twice = NewBook()
+    twice.Add(NewSheet("a"))
+    twice.Add(NewSheet("A"))
+    expect(problem(&twice) == "there are two sheets named A")
+    const names = ["", "a/b", "'a", "12345678901234567890123456789012", "[x]"]
+    for name in names {
+        var other = NewBook()
+        other.Add(NewSheet(name))
+        expect(text.StartsWith(problem(&other), "the name "))
+    }
+}
+
+test "characters that XML cannot hold are written" {
+    const words = octets.FromHex("01efbfbe61efbfbf0d0a") else {
+        panic("no digits")
+    }
+    expect(escapedText(wordsOf(words)) == "_x0001__xFFFE_a_xFFFF__x000D_\n")
+    expect(plainText("_x0001__xFFFE_a_xFFFF__x000D_\n") == wordsOf(words))
+    var sheet = NewSheet("x")
+    sheet.Set("A1", .Text(words = wordsOf(words)))
+    expect(again(sheet).Words(0, 0) == wordsOf(words))
+}
+
+test "workbooks have many sheets" {
+    var book = NewBook()
+    var hidden = NewSheet("Hidden")
+    hidden.IsHidden = true
+    book.Add(hidden)
+    book.Add(NewSheet("Seen"))
+    const file = opened(finishedBook(&book))
+    var out = ""
+    file.Names().Each(fn(at usize, name String) void capture(&out) {
+        out += name + ","
+    })
+    const first = file.Sheet("hidden") else reason {
+        panic(Reason(reason))
+    }
+    expect(out == "Hidden,Seen," && first.IsHidden && first.Rows() == 0)
+}
